@@ -52,11 +52,28 @@ def select_price(breaks, qty):
     return max(applicable, key=lambda pair: pair[0])[1] if applicable else None
 
 
+def safe_http_error(response, supplier):
+    """Avoid printing request URLs containing credentials."""
+    status = response.status_code
+    try:
+        payload = response.json()
+        detail = payload.get('error_description') or payload.get('error') or payload.get('message') or payload.get('Message')
+        if not isinstance(detail, str) or any(word in detail.lower() for word in ('key=', 'secret', 'token=', 'apikey', 'client_id=')):
+            detail = None
+    except (ValueError, AttributeError):
+        detail = None
+    hints = {('DigiKey', 401): 'Check Production credentials and 2-legged OAuth entitlement.',
+             ('DigiKey', 403): 'Check Product Information V4 Production subscription.',
+             ('Mouser', 403): 'Check Search API key approval and restrictions.'}
+    return f'{supplier} HTTP {status}' + (f' ({detail[:100]})' if detail else '') + '. ' + hints.get((supplier, status), 'Check supplier permissions or limits.')
+
+
 def mouser_lookup(mpn, qty, key):
     url = 'https://api.mouser.com/api/v1/search/partnumber'
     payload = {'SearchByPartRequest': {'mouserPartNumber': mpn, 'partSearchOptions': 'None'}}
     response = requests.post(url, params={'apiKey': key}, json=payload, timeout=30)
-    response.raise_for_status()
+    if not response.ok:
+        raise ValueError(safe_http_error(response, 'Mouser'))
     data = response.json()
     if data.get('Errors'):
         raise ValueError(str(data['Errors'])[:200])
@@ -91,7 +108,8 @@ def mouser_lookup(mpn, qty, key):
 def digikey_token(client_id, client_secret):
     response = requests.post('https://api.digikey.com/v1/oauth2/token', data={
         'client_id': client_id, 'client_secret': client_secret, 'grant_type': 'client_credentials'}, timeout=30)
-    response.raise_for_status()
+    if not response.ok:
+        raise ValueError(safe_http_error(response, 'DigiKey'))
     return response.json()['access_token']
 
 
@@ -103,7 +121,8 @@ def digikey_lookup(mpn, qty, client_id, client_secret, account_id):
         headers['X-DIGIKEY-Account-Id'] = account_id
     response = requests.get(f'https://api.digikey.com/products/v4/search/{quote(mpn, safe="")}/pricing',
                             headers=headers, params={'limit': 10, 'offset': 0}, timeout=30)
-    response.raise_for_status()
+    if not response.ok:
+        raise ValueError(safe_http_error(response, 'DigiKey'))
     rows = []
     for product in response.json().get('Products') or []:
         matched = str(product.get('ManufacturerProductNumber') or product.get('ManufacturerPartNumber') or '').strip()
