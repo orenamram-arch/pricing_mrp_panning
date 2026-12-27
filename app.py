@@ -1,11 +1,11 @@
-# Gossip Buyer - מודיעין רכש. דוחות הרכש נשארים מקומיים; רק לשונית "מחירי שוק" פונה ל-Mouser/DigiKey.
+# Gossip Buyer - מודיעין רכש. דוחות הרכש נשארים מקומיים. "מחירי שוק" פונה ל-Mouser/DigiKey, ו"צ'אט" (אם הוגדר) שולח תקציר ל-Copilot Studio.
 # התקנה:  pip install -r requirements.txt
 # הרצה:   streamlit run gossip_buyer.py --server.address=localhost --browser.gatherUsageStats=false
 # אפשר להניח את שני הדוחות בתיקיית data ליד הקובץ, והם ייטענו אוטומטית.
-import io, os, re, html, base64
+import io, os, re, html, base64, asyncio
 from pathlib import Path
 from urllib.parse import quote, quote_plus
-import numpy as np, pandas as pd, requests, streamlit as st
+import numpy as np, pandas as pd, requests, streamlit as st, altair as alt
 from docx import Document
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml.ns import qn
@@ -141,7 +141,7 @@ def slip(d): return d.expected > d.due
 
 def kpis(items):
     for col, (label, value) in zip(st.columns(len(items)), items):
-        col.markdown(f"<div class='kpi'><span>{label}</span><b>{html.escape(str(value))}</b></div>", unsafe_allow_html=True)
+        col.markdown(f"<div class='kpi'><span>{label}</span><b style='direction:{'rtl' if 'מתוך' in str(value) else 'ltr'};unicode-bidi:isolate'>{html.escape(str(value))}</b></div>", unsafe_allow_html=True)
 
 def table(d, cols=None, limit=2000):
     d = d[cols] if cols else d
@@ -220,8 +220,8 @@ def brief(name, o, h, offer=None):
     if offer: s.insert(1, ("ההצעה הנבדקת", offer))
     return make_docx(f"תיק משא ומתן - {name}", s)
 
-def answer(q, o, h, parts):
-    """מענה מבוסס כללים על הנתונים המקומיים בלבד (לא מודל שפה)."""
+def find_scope(q, o, h, parts):
+    """מזהה בשאלה מק"ט, ספק ומינהל."""
     nq, up = norm(q), q.upper()
     tokens = [t.strip(".?,:\"'") for t in re.split(r"\s+", up)]
     part = next((parts[t] for t in tokens if t in parts and len(t) > 2), None)
@@ -231,6 +231,12 @@ def answer(q, o, h, parts):
         return code.upper() in tokens or (len(norm(name)) > 3 and norm(name) in nq)
     sup = max((s for s in sups if s and sup_hit(s)), key=len, default=None)
     div = max((v for v in o.division.astype(str).unique() if len(norm(v)) > 2 and norm(v) in nq), key=len, default=None)
+    return part, sup, div
+
+def answer(q, o, h, parts):
+    """מענה מבוסס כללים על הנתונים המקומיים בלבד (לא מודל שפה)."""
+    up = q.upper()
+    part, sup, div = find_scope(q, o, h, parts)
     if not (part or sup or div): return "ציין שם או קוד ספק, מק\"ט יצרן או מינהל כפי שהם מופיעים בדוחות.", None
     scope = []
     for col, v in (("part", part), ("supplier", sup), ("division", div)):
@@ -510,6 +516,258 @@ def market_tab(data, parts, to_usd):
         if best is not None: best.to_excel(w, index=False, sheet_name="Lowest listed")
     st.download_button("⬇️ הורד Excel", out.getvalue(), "component_sourcing_results.xlsx")
 
+# ---------- Copilot Studio ----------
+COPILOT_KEYS = ("COPILOT_TENANT_ID", "COPILOT_CLIENT_ID", "COPILOT_CONNECTION_STRING", "COPILOT_ENVIRONMENT_ID", "COPILOT_AGENT_ID")
+MAX_CONTEXT = 6000
+
+def copilot_config():
+    c = {k: secret(k).strip() for k in COPILOT_KEYS}
+    ready = c["COPILOT_TENANT_ID"] and c["COPILOT_CLIENT_ID"] and (c["COPILOT_CONNECTION_STRING"] or (c["COPILOT_ENVIRONMENT_ID"] and c["COPILOT_AGENT_ID"]))
+    return c if ready else None
+
+def build_context(q, o, h, parts):
+    """תקציר מקומי שרלוונטי לשאלה. רק הטקסט הזה נשלח לסוכן, לא הקבצים."""
+    part, sup, div = find_scope(q, o, h, parts)
+    scope = []
+    for col, v in (("part", part), ("supplier", sup), ("division", div)):
+        if v: o, h = o[o[col] == v], h[h[col] == v]; scope.append(v)
+    def lines(title, series):
+        return [f"{title}:"] + [f"- {k}: {money(v)}" for k, v in series.items() if v]
+    out = [f"היקף: {' · '.join(scope) or 'כל הנתונים'}. תאריך: {TODAY:%d/%m/%Y}. מטבע: {SIGN or 'לא צוין'}.",
+           f'יתרה פתוחה (עול"ב): {money(o.open_value.sum())}, {o.order.nunique():,} הזמנות, מהן {o[late(o)].order.nunique():,} עברו את המועד החוזי.',
+           f"ערך רכש מצטבר {YEARS} (כולל מה שסופק): {money(h.value.sum())}, {h.order.nunique():,} הזמנות."]
+    years = h.dropna(subset=["open_date"])
+    if len(years): out += lines("ערך רכש לפי שנה", years.groupby(years.open_date.dt.year.astype(int)).value.sum())
+    if not sup:
+        out += lines('ספקים מובילים לפי עול"ב', top(o, "supplier", "open_value"))
+        out += lines("ספקים מובילים לפי ערך רכש", top(h, "supplier", "value"))
+        out += lines('ספקים מובילים לפי עול"ב באיחור', top(o[late(o)], "supplier", "open_value"))
+    if not div: out += lines('עול"ב לפי מינהל', top(o, "division", "open_value", 8))
+    if scope:
+        out += ["תובנות:"] + [f"- {i}" for i in supplier_insights(o, h)]
+        out.append("תנאי תשלום: " + (" | ".join(sorted(set(o.pay_terms.astype(str)) - {""})[:8]) or "אין נתון"))
+        out.append("שורות פתוחות גדולות (מקט | ספק | כמות | מחיר יחידה | מועד חוזי):")
+        for r in o.nlargest(20, "open_value").itertuples():
+            out.append(f"- {r.part or r.desc} | {r.supplier} | {r.open_qty:,.0f} | {price(r.unit)} | {r.due:%d/%m/%Y}")
+    text = ""
+    for line in out:
+        if len(text) + len(line) > MAX_CONTEXT: break
+        text += line + "\n"
+    return text
+
+def copilot_ask(cfg, message):
+    """התחברות בחשבון הארגוני של המשתמש (Entra ID) ושליחת שאלה לסוכן."""
+    import msal
+    from microsoft_agents.copilotstudio.client import ConnectionSettings, CopilotClient
+    settings = ConnectionSettings(environment_id=cfg["COPILOT_ENVIRONMENT_ID"], agent_identifier=cfg["COPILOT_AGENT_ID"],
+                                  direct_connect_url=cfg["COPILOT_CONNECTION_STRING"] or None)
+    ss = st.session_state
+    if "msal" not in ss:
+        ss["msal"] = msal.PublicClientApplication(cfg["COPILOT_CLIENT_ID"], authority=f"https://login.microsoftonline.com/{cfg['COPILOT_TENANT_ID']}")
+    app, scopes = ss["msal"], [CopilotClient.scope_from_settings(settings)]
+    accounts = app.get_accounts()
+    token = app.acquire_token_silent(scopes, account=accounts[0]) if accounts else None
+    if not token: token = app.acquire_token_interactive(scopes, timeout=180)
+    if "access_token" not in token: raise RuntimeError(token.get("error_description") or token.get("error") or "ההתחברות נכשלה")
+
+    async def run():
+        client = CopilotClient(settings, token["access_token"])
+        conv = ss.get("copilot_conv")
+        if not conv:
+            async for a in client.start_conversation(emit_start_conversation_event=False):
+                if a.conversation: conv = a.conversation.id
+            conv = conv or client._current_conversation_id
+        replies = []
+        async for a in client.ask_question(message, conv):
+            if a.type == "message" and a.text: replies.append(a.text)
+        ss["copilot_conv"] = conv
+        return "\n\n".join(replies) or "הסוכן לא החזיר תשובה."
+    return asyncio.run(run())
+
+def copilot_panel(cfg, o, h, parts):
+    st.caption("השאלה ותקציר הנתונים הרלוונטי נשלחים לסוכן Gossip Buyer ב־Copilot Studio בחשבון הארגוני שלך. הקבצים עצמם לא נשלחים.")
+    chat = st.session_state.setdefault("chat", [])
+    if st.button("שיחה חדשה"):
+        chat.clear(); st.session_state.pop("copilot_conv", None)
+    for role, text in chat:
+        with st.chat_message(role): st.markdown(text.replace("$", "\\$"))
+    with st.form("ask", clear_on_submit=True):
+        q = st.text_area("שאלה לסוכן", placeholder="עם איזה ספק כדאי לפתוח משא ומתן ולמה?")
+        sent = st.form_submit_button("שלח")
+    if sent and q.strip():
+        context = build_context(q, o, h, parts)
+        message = f"ענה בעברית ורק על סמך הנתונים שלהלן. אם חסר מידע, אמור זאת.\n\nנתונים:\n{context}\nשאלה: {q}"
+        try:
+            with st.spinner("שואל את הסוכן... בפעם הראשונה ייפתח חלון התחברות"):
+                reply = copilot_ask(cfg, message)
+        except ImportError:
+            st.error("חסרות חבילות. הרץ: pip install -r requirements.txt"); return
+        except Exception as e:
+            st.session_state.pop("copilot_conv", None)
+            st.error(f"החיבור ל־Copilot נכשל: {safe_text(e)}"); return
+        chat += [("user", q), ("assistant", reply)]
+        st.session_state["last_sent"] = message
+        st.rerun()
+    if "last_sent" in st.session_state:
+        with st.expander("מה נשלח בשאלה האחרונה"): st.text(st.session_state["last_sent"])
+
+# ---------- גרפים ----------
+def show_chart(c, height):
+    st.altair_chart(c.properties(height=height).configure_axis(labelLimit=320, labelFontSize=12, grid=True, gridColor="#e8e8e8"), width="stretch")
+
+def hbar(series, title, fmt=",.0f"):
+    d = series.reset_index(); d.columns = ["name", "v"]; d["name"] = d.name.astype(str).replace("", "ללא")
+    if d.empty or not d.v.abs().sum(): st.info("אין נתונים."); return
+    c = alt.Chart(d).mark_bar(color=BLUE, cornerRadiusEnd=4).encode(
+        x=alt.X("v:Q", title=title, axis=alt.Axis(format="~s")), y=alt.Y("name:N", sort=None, title=None, axis=alt.Axis(labelOverlap=False)),
+        tooltip=[alt.Tooltip("name:N", title="שם"), alt.Tooltip("v:Q", title=title, format=fmt)])
+    show_chart(c, max(170, 32 * len(d)))
+
+def vbar(series, title):
+    d = series.reset_index(); d.columns = ["name", "v"]; d["name"] = d.name.astype(str)
+    c = alt.Chart(d).mark_bar(color=BLUE, cornerRadiusEnd=4).encode(
+        x=alt.X("name:N", sort=None, title=None), y=alt.Y("v:Q", title=title, axis=alt.Axis(format="~s")),
+        tooltip=[alt.Tooltip("name:N", title="קבוצה"), alt.Tooltip("v:Q", title=title, format=",.0f")])
+    show_chart(c, 300)
+
+# ---------- ניתוחים ----------
+@st.cache_data(show_spinner="מחשב ניתוחים...", max_entries=20)
+def analytics(files, div):
+    o, h, _ = build(files)
+    if div: o, h = o[o.division == div], h[h.division == div]
+    r = {}
+    sv = h.groupby("supplier", observed=True).value.sum().sort_values(ascending=False)
+    sv = sv[sv > 0]; cum = sv.cumsum() / sv.sum()
+    r["n80"], r["nsup"] = (int((cum < .8).sum()) + 1 if len(sv) else 0), len(sv)
+    r["pareto"] = pd.DataFrame({"rank": np.arange(1, len(sv) + 1), "cum": cum.values, "supplier": sv.index.astype(str)}).head(500)
+    lt = o[late(o)]
+    days = (TODAY - lt.due).dt.days
+    r["aging"] = lt.open_value.groupby(pd.cut(days, [0, 30, 90, 180, 365, 10**6], labels=["1-30 ימים", "31-90", "91-180", "181-365", "מעל שנה"]), observed=False).sum()
+    fut = o[~late(o)]
+    month = fut.expected.where(fut.expected > fut.due, fut.due).dt.to_period("M")
+    m = fut.open_value.groupby(month).sum()
+    m = m.reindex(pd.period_range(TODAY.to_period("M"), periods=18, freq="M"), fill_value=0)
+    m.index = m.index.strftime("%m/%y"); r["forecast"] = m
+    g = o.assign(is_late=late(o)).groupby("supplier", observed=True).agg(v=("open_value", "sum"), pct=("is_late", "mean"), n=("order", "nunique"))
+    r["risk"] = g[g.v > 0].nlargest(60, "v").reset_index().astype({"supplier": str})
+    r["buyers"] = lt.groupby("buyer", observed=True).order.nunique().sort_values(ascending=False).head(15)
+    r["terms"] = o.groupby("pay_terms", observed=True).open_value.sum().sort_values(ascending=False).head(10)
+    r["cats"] = top(h, "item_cat", "value")
+    y = h.dropna(subset=["open_date"])
+    yy = y.groupby(["supplier", y.open_date.dt.year.astype(int)], observed=True).value.sum().unstack(fill_value=0)
+    if yy.shape[1] >= 2:
+        a, b = sorted(yy.columns)[-2:]
+        d = (yy[b] - yy[a]).sort_values()
+        r["up"], r["down"], r["years"] = d[d > 0].tail(10)[::-1], d[d < 0].head(10).abs(), (a, b)
+    x = h[h.part != ""]
+    n = x.groupby("part").supplier.nunique()
+    one = x[x.part.isin(n[n == 1].index)]
+    r["single_n"], r["parts_n"] = int((n == 1).sum()), len(n)
+    r["single"] = one.groupby("part").agg(desc=("desc", "first"), supplier=("supplier", "first"), value=("value", "sum")).nlargest(100, "value").reset_index()
+    u = o[o.unit.notna() & (o.part != "")]
+    mn = u.groupby("part").unit.transform("min")
+    u = u.assign(extra=(u.unit - mn) * u.open_qty)
+    v = u.groupby("part").agg(desc=("desc", "first"), orders=("order", "nunique"), mn=("unit", "min"), mx=("unit", "max"), extra=("extra", "sum"))
+    r["spread"] = v[(v.orders > 1) & (v.extra > 0)].nlargest(100, "extra").round(4).reset_index()
+    return r
+
+def analytics_tab(files, divisions):
+    div = st.selectbox("סינון לפי מינהל", divisions, index=None, placeholder="כל הארגון", key="adiv")
+    r = analytics(files, div)
+    kpis([("ספקים שמרכזים 80% מהרכש", f"{r['n80']:,} מתוך {r['nsup']:,}"),
+          ('מק"טים עם ספק יחיד', f"{r['single_n']:,} מתוך {r['parts_n']:,}"),
+          ("ערך באיחור", money(r["aging"].sum()))])
+    st.subheader("ריכוזיות ספקים (פארטו)")
+    if len(r["pareto"]):
+        c = alt.Chart(r["pareto"]).mark_line(color=BLUE, strokeWidth=2).encode(
+            x=alt.X("rank:Q", title="ספקים, מהגדול לקטן (עד 500)"), y=alt.Y("cum:Q", title="חלק מצטבר מהרכש", axis=alt.Axis(format="%")),
+            tooltip=[alt.Tooltip("rank:Q", title="דירוג"), alt.Tooltip("supplier:N", title="ספק"), alt.Tooltip("cum:Q", title="מצטבר", format=".1%")])
+        show_chart(c, 260)
+    a, b = st.columns(2)
+    with a: st.subheader("גיל האיחור"); vbar(r["aging"], "ערך באיחור")
+    with b: st.subheader("צפי אספקות ל־18 חודשים"); vbar(r["forecast"], 'ערך עול"ב'); st.caption("לפי המאוחר מבין המועד החוזי והצפוי. לא כולל שורות באיחור.")
+    st.subheader("מפת סיכון ספקים (60 הגדולים בעול\"ב)")
+    if len(r["risk"]):
+        c = alt.Chart(r["risk"]).mark_circle(color=BLUE, size=110, opacity=.7, stroke="white", strokeWidth=2).encode(
+            x=alt.X("v:Q", title='ערך עול"ב', scale=alt.Scale(type="log", nice=False), axis=alt.Axis(format="~s")),
+            y=alt.Y("pct:Q", title="אחוז שורות באיחור", axis=alt.Axis(format="%")),
+            tooltip=[alt.Tooltip("supplier:N", title="ספק"), alt.Tooltip("v:Q", title='עול"ב', format=",.0f"), alt.Tooltip("pct:Q", title="באיחור", format=".0%"), alt.Tooltip("n:Q", title="הזמנות")])
+        show_chart(c, 340)
+        st.caption("ימין למעלה: הרבה כסף פתוח והרבה איחורים. אלה הספקים לטפל בהם קודם.")
+    if "years" in r:
+        y0, y1 = r["years"]
+        a, b = st.columns(2)
+        with a: st.subheader(f"הגידול הגדול {y0}→{y1}"); hbar(r["up"], "תוספת ערך")
+        with b: st.subheader(f"הירידה הגדולה {y0}→{y1}"); hbar(r["down"], "ירידה בערך")
+    st.subheader("פערי מחיר בתוך אותו מק\"ט")
+    st.caption('"עודף" = כמה היה נחסך אילו כל הכמות בעול"ב הייתה במחיר הנמוך ביותר. זה סימן לבדיקה, לא חיסכון ודאי: ייתכנו הבדלי כמות, מפרט, יחידות מידה או הנדסה חד־פעמית.')
+    table(r["spread"].rename(columns={"orders": "הזמנות", "mn": "מחיר נמוך", "mx": "מחיר גבוה", "extra": "עודף מול המינימום"}))
+    st.subheader('תלות בספק יחיד - 100 המק"טים הגדולים')
+    table(r["single"])
+    a, b = st.columns(2)
+    with a: st.subheader("הזמנות באיחור לפי קניין"); hbar(r["buyers"], "הזמנות")
+    with b: st.subheader("עול\"ב לפי תנאי תשלום"); hbar(r["terms"], 'ערך עול"ב')
+    st.subheader("ערך רכש לפי קטגוריה"); hbar(r["cats"], "ערך רכש")
+
+# ---------- השוואה לשוק לפריט בודד ----------
+@st.cache_data(ttl=3600, show_spinner=False, max_entries=500)
+def live_prices(mpn, qty, mouser_key, digi_id, digi_secret, digi_account):
+    rows = []
+    for on, name, fn, args in ((mouser_key, "Mouser", mouser_lookup, (mpn, qty, mouser_key)),
+                               (digi_id and digi_secret, "DigiKey", digikey_lookup, (mpn, qty, digi_id, digi_secret, digi_account))):
+        if not on: continue
+        try: rows.extend(fn(*args))
+        except Exception as exc: rows.append(empty(mpn, name, qty, f"API error: {safe_text(exc)}"))
+    return pd.DataFrame(rows, columns=COLUMNS)
+
+def part_compare(part, o, h, stats, to_usd):
+    st.subheader('היסטוריה מהעול"ב מול השוק')
+    u = o[o.unit.notna()]
+    left, right = st.columns(2)
+    market = None
+    with right:
+        st.markdown("**חיפוש ברשת**")
+        links = {"Google": f"https://www.google.com/search?q={quote_plus(part + ' price')}",
+                 "Octopart": f"https://octopart.com/search?q={quote_plus(part)}",
+                 "Findchips": f"https://www.findchips.com/search/{quote(part, safe='')}"}
+        for col, (n, url) in zip(st.columns(3), links.items()): col.link_button(n, url)
+        auto = st.toggle('חיפוש מחיר אוטומטי (שולח מק"ט וכמות ל־Mouser / DigiKey)', value=secret("AUTO_MARKET_SEARCH") == "1", key="auto")
+        default = int(u.open_qty.median()) if len(u) else 1
+        qty = st.number_input("כמות להשוואה", min_value=1, value=max(default, 1), key=f"mq_{part}")
+        keys = [secret(k) for k in ("MOUSER_API_KEY", "DIGIKEY_CLIENT_ID", "DIGIKEY_CLIENT_SECRET", "DIGIKEY_ACCOUNT_ID")]
+        if not (keys[0] or (keys[1] and keys[2])):
+            st.info("כדי לראות מחירים כאן, הוסף ל־secrets.toml את MOUSER_API_KEY או את מפתחות DigiKey.")
+        elif auto:
+            with st.spinner("מחפש ברשת..."): res = live_prices(part, qty, *keys)
+            priced = res[res["Unit price"].notna() & (res.Currency == "USD")]
+            if len(priced): market = priced.groupby("Supplier")["Unit price"].min()
+            else: st.info("לא נמצא מחיר בדולר למק\"ט הזה.")
+            st.dataframe(res[["Supplier", "Unit price", "Currency", "Stock", "Lead time", "Status"]].astype({"Stock": "string", "Lead time": "string"}), hide_index=True, width="stretch")
+    with left:
+        st.markdown('**מחירים מהעול"ב**')
+        if not stats: st.info('אין מחיר יחידה בעול"ב.')
+        else:
+            bars = {'עול"ב - מינימום': stats["mn"], 'עול"ב - ממוצע': stats["avg"], 'עול"ב - מקסימום': stats["mx"]}
+            if market is not None and to_usd:
+                bars = {k: v * to_usd for k, v in bars.items()} | {f"{k} (שוק)": v for k, v in market.items()}
+                cheapest = market.min(); gap = (stats["avg"] * to_usd / cheapest - 1) * 100
+                (st.warning if gap > 10 else st.success)(f"הממוצע בעול\"ב {'גבוה' if gap > 0 else 'נמוך'} ב־{abs(gap):.0f}% מהמחיר הנמוך שנמצא בשוק. יש לוודא אותה איכות, אריזה ודרישות.")
+            elif market is not None: st.info("בחר בסרגל הצד את מטבע הדוחות כדי להשוות.")
+            hbar(pd.Series(bars).round(4), "מחיר יחידה" + (" (USD)" if market is not None and to_usd else ""), ",.4f")
+    t = u.dropna(subset=["open_date"])
+    if len(t):
+        st.markdown('**כל שורות העול"ב לפי תאריך פתיחה**')
+        d = pd.DataFrame({"date": t.open_date, "unit": t.unit, "qty": t.open_qty, "supplier": t.supplier.astype(str), "order": t.order})
+        c = alt.Chart(d).mark_circle(color=BLUE, size=100, opacity=.75, stroke="white", strokeWidth=2).encode(
+            x=alt.X("date:T", title="תאריך פתיחה"), y=alt.Y("unit:Q", title="מחיר יחידה", scale=alt.Scale(zero=False)),
+            tooltip=[alt.Tooltip("date:T", title="תאריך", format="%d/%m/%Y"), alt.Tooltip("unit:Q", title="מחיר", format=",.4f"),
+                     alt.Tooltip("qty:Q", title="כמות", format=",.0f"), alt.Tooltip("supplier:N", title="ספק"), alt.Tooltip("order:N", title="הזמנה")])
+        show_chart(c, 280)
+    y = h.dropna(subset=["open_date"])
+    if len(y):
+        st.markdown('**ערך רכש של הפריט לפי שנה (דוח פרט)**')
+        vbar(y.groupby(y.open_date.dt.year.astype(int)).value.sum(), "ערך רכש")
+
 # ---------- ממשק ----------
 st.set_page_config(page_title="Gossip Buyer", page_icon=io.BytesIO(base64.b64decode(ICON)), layout="wide")
 st.markdown(f"""<style>
@@ -561,7 +819,7 @@ YEARS = f"{int(y.min())}–{int(y.max())}" if len(y) else ""
 suppliers = sorted((set(hist.supplier.astype(str)) | set(op.supplier.astype(str))) - {""})
 divisions = sorted((set(hist.division.astype(str)) | set(op.division.astype(str))) - {""})
 
-tabs = st.tabs(["🏠 דשבורד", "🏭 ספק", '🔩 מק"ט', "🏢 מינהל רכש", "🤝 איחוד ביקושים", "💬 צ'אט", "🌐 מחירי שוק"])
+tabs = st.tabs(["🏠 דשבורד", "📊 ניתוחים", "🏭 ספק", '🔩 מק"ט', "🏢 מינהל רכש", "🤝 איחוד ביקושים", "💬 צ'אט", "🌐 מחירי שוק"])
 
 with tabs[0]:
     shared = op[op.part != ""].groupby("part").division.nunique()
@@ -575,6 +833,9 @@ with tabs[0]:
     t = top(hist, "supplier", "value"); table(pd.DataFrame({"supplier": t.index.astype(str), "value": t.values.round(0)}))
 
 with tabs[1]:
+    analytics_tab(files, divisions)
+
+with tabs[2]:
     name = st.selectbox("חיפוש ספק לפי שם או קוד", suppliers, index=None, placeholder="הקלד שם או קוד", key="sup")
     if name:
         o, h = op[op.supplier == name], hist[hist.supplier == name]
@@ -597,7 +858,7 @@ with tabs[1]:
         x.download_button("📄 תיק משא ומתן (Word)", brief(name, o, h), "negotiation.docx")
         y.link_button("🌐 חיפוש אתר הספק (שם הספק בלבד נשלח)", "https://www.google.com/search?q=" + quote_plus(name.partition("- ")[2] or name))
 
-with tabs[2]:
+with tabs[3]:
     term = st.text_input('חיפוש לפי מק"ט יצרן או תיאור (לפחות 3 תווים)', key="pterm")
     part = None
     if len(term) >= 3:
@@ -607,7 +868,7 @@ with tabs[2]:
         else: part = st.selectbox(f"{len(hits):,} תוצאות" + (" (מוצגות 200)" if len(hits) > 200 else ""), hits[:200], format_func=lambda p: f"{p} - {descs[p]}", key="part")
     if part:
         o, h = op[op.part == part], hist[hist.part == part]; s = part_stats(o)
-        kpis([("ערך רכש", money(h.value.sum())), ("הזמנות", f"{h.order.nunique():,}"), ('כמות עול"ב', f"{o.open_qty.sum():,.0f}"),
+        kpis([("ערך רכש", money(h.value.sum())), ("הזמנות בדוח הפרט", f"{h.order.nunique():,}"), ('כמות עול"ב', f"{o.open_qty.sum():,.0f}"),
               ("ספקים", len(set(h.supplier.astype(str)) | set(o.supplier.astype(str))))])
         if not s: st.info('אין בדוח העול"ב מחיר יחידה למק"ט הזה. דוח הפרט כולל ערך בלי כמות, ולכן אי אפשר לגזור ממנו מחיר.')
         else:
@@ -632,13 +893,12 @@ with tabs[2]:
             x = o[o.unit.notna()]
             st.subheader("ספקים")
             table(x.groupby("supplier", observed=True).agg(**{"מחיר מינימלי": ("unit", "min"), "מחיר חציוני": ("unit", "median"), "הזמנות": ("order", "nunique")}).round(4).reset_index())
-            tr = x.dropna(subset=["open_date"])
-            if len(tr) > 1: st.subheader("מחיר לפי רבעון פתיחת ההזמנה"); st.line_chart(tr.groupby(tr.open_date.dt.to_period("Q").astype(str)).unit.median(), color=BLUE)
             main = x.groupby("supplier", observed=True).open_value.sum().idxmax()
             st.download_button(f"📄 תיק משא ומתן מול {main}", brief(main, op[op.supplier == main], hist[hist.supplier == main], lines or None), "negotiation_part.docx")
+        part_compare(part, o, h, s, to_usd)
         st.subheader("הזמנות פתוחות"); open_table(o)
 
-with tabs[3]:
+with tabs[4]:
     div = st.selectbox("מינהל רכש", divisions, index=None, placeholder="בחר מינהל", key="div")
     if div:
         o, h = op[op.division == div], hist[hist.division == div]
@@ -654,7 +914,7 @@ with tabs[3]:
         table(pd.DataFrame({"supplier": t.index.astype(str), "value": t.values.round(0), "חלק %": (t.values / h.value.sum() * 100).round(1)}))
         st.subheader("הזמנות פעילות"); open_table(o)
 
-with tabs[4]:
+with tabs[5]:
     st.caption('מק"טים שפתוחים בשני מינהלים או יותר. אלה הזמנות שכבר יצאו: הן מצביעות על מועמדים להסכם מסגרת, לא על כמות שעוד אפשר לאחד.')
     x = op[op.part != ""]
     x = x[x.part.isin(x.groupby("part").division.nunique().loc[lambda s: s >= 2].index)]
@@ -668,13 +928,16 @@ with tabs[4]:
         st.caption("פער גדול מאוד עשוי להעיד על יחידות מידה שונות או על הנדסה חד-פעמית. לבדוק לפני משא ומתן.")
         st.download_button("⬇️ ייצוא ל־CSV", g.to_csv(index=False).encode("utf-8-sig"), "consolidation.csv")
 
-with tabs[5]:
-    st.caption("מענה לפי כללים על הדוחות שטענת, בלי שליחה לאינטרנט. לשאלות חופשיות השתמש בסוכן ב־Copilot Studio.")
-    st.caption('דוגמאות: "כמה הזמנות פתוחות יש מול <קוד ספק>?" · "קיבלתי הצעה של 45 $ ל <מק״ט יצרן>"')
-    q = st.text_input("שאלה", key="q")
-    if q:
-        text, tbl = answer(q, op, hist, {p.upper(): p for p in descs}); st.markdown(text.replace("$", "\\$"))
-        if tbl is not None: table(tbl)
-
 with tabs[6]:
+    cfg = copilot_config()
+    if cfg: copilot_panel(cfg, op, hist, {p.upper(): p for p in descs})
+    else:
+        st.info("Copilot עדיין לא מוגדר. מלא את הפרטים בקובץ ‎.streamlit/secrets.toml והפעל מחדש. בינתיים פועל חיפוש מהיר מקומי.")
+        st.caption('דוגמאות: "כמה הזמנות פתוחות יש מול <קוד ספק>?" · "קיבלתי הצעה של 45 $ ל <מק״ט יצרן>"')
+        q = st.text_input("חיפוש מהיר לפי ספק, מק\"ט או מינהל", key="q")
+        if q:
+            text, tbl = answer(q, op, hist, {p.upper(): p for p in descs}); st.markdown(text.replace("$", "\\$"))
+            if tbl is not None: table(tbl)
+
+with tabs[7]:
     market_tab(op, list(descs), to_usd)
