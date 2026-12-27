@@ -52,28 +52,11 @@ def select_price(breaks, qty):
     return max(applicable, key=lambda pair: pair[0])[1] if applicable else None
 
 
-def safe_http_error(response, supplier):
-    """Avoid printing request URLs containing credentials."""
-    status = response.status_code
-    try:
-        payload = response.json()
-        detail = payload.get('error_description') or payload.get('error') or payload.get('message') or payload.get('Message')
-        if not isinstance(detail, str) or any(word in detail.lower() for word in ('key=', 'secret', 'token=', 'apikey', 'client_id=')):
-            detail = None
-    except (ValueError, AttributeError):
-        detail = None
-    hints = {('DigiKey', 401): 'Check Production credentials and 2-legged OAuth entitlement.',
-             ('DigiKey', 403): 'Check Product Information V4 Production subscription.',
-             ('Mouser', 403): 'Check Search API key approval and restrictions.'}
-    return f'{supplier} HTTP {status}' + (f' ({detail[:100]})' if detail else '') + '. ' + hints.get((supplier, status), 'Check supplier permissions or limits.')
-
-
 def mouser_lookup(mpn, qty, key):
     url = 'https://api.mouser.com/api/v1/search/partnumber'
     payload = {'SearchByPartRequest': {'mouserPartNumber': mpn, 'partSearchOptions': 'None'}}
     response = requests.post(url, params={'apiKey': key}, json=payload, timeout=30)
-    if not response.ok:
-        raise ValueError(safe_http_error(response, 'Mouser'))
+    response.raise_for_status()
     data = response.json()
     if data.get('Errors'):
         raise ValueError(str(data['Errors'])[:200])
@@ -108,8 +91,7 @@ def mouser_lookup(mpn, qty, key):
 def digikey_token(client_id, client_secret):
     response = requests.post('https://api.digikey.com/v1/oauth2/token', data={
         'client_id': client_id, 'client_secret': client_secret, 'grant_type': 'client_credentials'}, timeout=30)
-    if not response.ok:
-        raise ValueError(safe_http_error(response, 'DigiKey'))
+    response.raise_for_status()
     return response.json()['access_token']
 
 
@@ -119,39 +101,61 @@ def digikey_lookup(mpn, qty, client_id, client_secret, account_id):
                'X-DIGIKEY-Locale-Language': 'en', 'X-DIGIKEY-Locale-Currency': 'USD'}
     if account_id:
         headers['X-DIGIKEY-Account-Id'] = account_id
-    response = requests.get(f'https://api.digikey.com/products/v4/search/{quote(mpn, safe="")}/pricing',
-                            headers=headers, params={'limit': 10, 'offset': 0}, timeout=30)
-    if not response.ok:
-        raise ValueError(safe_http_error(response, 'DigiKey'))
     rows = []
-    for product in response.json().get('Products') or []:
-        matched = str(product.get('ManufacturerProductNumber') or product.get('ManufacturerPartNumber') or '').strip()
-        if matched.casefold() != mpn.casefold():
-            continue
-        breaks = []
-        for item in product.get('StandardPricing') or product.get('ProductVariations') or []:
-            if not isinstance(item, dict):
+    # ProductPricing returns ProductPricings, not Products. Iterate through pages.
+    for offset in range(0, 100, 10):
+        response = requests.get(
+            f'https://api.digikey.com/products/v4/search/{quote(mpn, safe="")}/pricing',
+            headers=headers, params={'limit': 10, 'offset': offset}, timeout=30)
+        if not response.ok:
+            raise ValueError(safe_http_error(response, 'DigiKey'))
+        data = response.json()
+        products = data.get('ProductPricings') or []
+        for product in products:
+            matched = str(product.get('ManufacturerProductNumber') or '').strip()
+            if matched.casefold() != mpn.casefold():
                 continue
-            for entry in item.get('StandardPricing') or item.get('Pricing') or [item]:
-                if not isinstance(entry, dict):
-                    continue
-                q = number(entry.get('BreakQuantity') or entry.get('Quantity'))
-                p = number(entry.get('UnitPrice') or entry.get('Price'))
-                if q is not None and p is not None:
-                    breaks.append((int(q), p))
-        price = select_price(breaks, qty)
-        manufacturer = product.get('Manufacturer') or {}
-        row = empty(mpn, 'DigiKey', qty)
-        row.update({'Manufacturer': manufacturer.get('Name') if isinstance(manufacturer, dict) else manufacturer,
-                    'Matched MPN': matched, 'Currency': 'USD', 'Unit price': price,
+            manufacturer = product.get('Manufacturer') or {}
+            variations = product.get('ProductVariations') or []
+            for variation in variations:
+                # Each packaging variation has its own price breaks and MOQ.
+                price_entries = variation.get('MyPricing') or variation.get('StandardPricing') or []
+                breaks = []
+                for entry in price_entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    q = number(entry.get('BreakQuantity'))
+                    price = number(entry.get('UnitPrice'))
+                    if q is not None and price is not None and q > 0:
+                        breaks.append((int(q), price))
+                moq = number(variation.get('MinimumOrderQuantity'))
+                price = select_price(breaks, qty) if moq is None or qty >= moq else None
+                row = empty(mpn, 'DigiKey', qty)
+                package = variation.get('PackageType') or {}
+                row.update({
+                    'Manufacturer': manufacturer.get('Name') if isinstance(manufacturer, dict) else manufacturer,
+                    'Matched MPN': matched,
+                    'Currency': ((data.get('SettingsUsed') or {}).get('SearchLocale') or {}).get('Currency') or 'USD',
+                    'Unit price': price,
                     'Extended price': round(price * qty, 4) if price is not None else None,
-                    'Price breaks': '; '.join(f'{q}: {p:g}' for q, p in sorted(breaks)) or None,
-                    'Stock': product.get('QuantityAvailable'), 'Lead time': product.get('ManufacturerLeadWeeks'),
-                    'MOQ': product.get('MinimumOrderQuantity'), 'Lifecycle': product.get('ProductStatus'),
-                    'Datasheet': product.get('DatasheetUrl'), 'Product URL': product.get('ProductUrl'),
-                    'Status': 'Matched' if price is not None else 'Matched; pricing unavailable'})
-        rows.append(row)
-    return rows or [empty(mpn, 'DigiKey', qty)]
+                    'Price breaks': '; '.join(f'{q}: {v:g}' for q, v in sorted(breaks)) or None,
+                    'Stock': variation.get('QuantityAvailableforPackageType'),
+                    'Lead time': product.get('ManufacturerLeadWeeks'),
+                    'MOQ': variation.get('MinimumOrderQuantity'),
+                    'Lifecycle': 'Obsolete' if product.get('IsObsolete') else ('Discontinued' if product.get('IsDiscontinued') else None),
+                    'Datasheet': product.get('DatasheetUrl'),
+                    'Product URL': product.get('ProductUrl'),
+                    'Status': ('Matched' if price is not None else 'Matched; price unavailable for quantity')
+                              + f' | DigiKey PN: {variation.get("DigiKeyProductNumber", "")}'
+                              + f' | Package: {package.get("Name", "") if isinstance(package, dict) else package}'
+                })
+                rows.append(row)
+            if not variations:
+                rows.append(empty(mpn, 'DigiKey', qty, 'Exact MPN found; no packaging/pricing variations returned'))
+        count = data.get('ProductsCount')
+        if len(products) < 10 or (isinstance(count, int) and offset + 10 >= count):
+            break
+    return rows or [empty(mpn, 'DigiKey', qty, 'No exact MPN in returned results; try DigiKey product number')]
 
 
 with st.sidebar:
