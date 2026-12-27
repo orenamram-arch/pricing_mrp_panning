@@ -1,7 +1,9 @@
 # Gossip Buyer - מודיעין רכש. דוחות הרכש נשארים מקומיים; רק לשונית "מחירי שוק" פונה ל-Mouser/DigiKey.
 # התקנה:  pip install -r requirements.txt
 # הרצה:   streamlit run gossip_buyer.py --server.address=localhost --browser.gatherUsageStats=false
+# אפשר להניח את שני הדוחות בתיקיית data ליד הקובץ, והם ייטענו אוטומטית.
 import io, os, re, html, base64
+from pathlib import Path
 from urllib.parse import quote, quote_plus
 import numpy as np, pandas as pd, requests, streamlit as st
 from docx import Document
@@ -14,133 +16,187 @@ LOGO = "iVBORw0KGgoAAAANSUhEUgAAAQQAAACECAYAAAB2z1VmAABcfklEQVR42u3955Ncd7YtiK21
 NAVY, BLUE = "#0b2265", "#1c48f0"
 TODAY = pd.Timestamp.today().normalize()
 
-# שדה: (תווית, חובה, כינויים אפשריים לכותרת העמודה)
-FIELDS = {
- "order": ("מס' הזמנה", True, ["מסהזמנה","הזמנה","מסמךרכש","po","ponumber","purchasingdocument","ebeln","order"]),
- "line": ("שורה", False, ["שורה","פריטבהזמנה","שורתהזמנה","line","item","ebelp"]),
- "supplier_code": ("קוד ספק", False, ["קודספק","מסספק","מספרספק","vendor","suppliercode","lifnr"]),
- "supplier": ("שם ספק", True, ["שםספק","ספק","suppliername","vendorname","supplier","name1"]),
- "division": ("מינהל רכש", True, ["מינהלרכש","מנהלרכש","מינהל","מנהל","חטיבה","ארגוןרכש","purchasingorg","division"]),
- "buyer": ("קניין", False, ["קניין","שםקניין","קבוצתרכש","buyer","purchasinggroup"]),
- "part": ('מק"ט', True, ["מקט","חומר","מספרפריט","material","partnumber","pn","matnr"]),
- "mfr_part": ('מק"ט יצרן', False, ["מקטיצרן","מספרחלקיצרן","mpn","mfrpartnumber","manufacturerpartnumber","mfrpn","mfrpn"]),
- "desc": ("תיאור", False, ["תיאור","תאור","תיאורחומר","תיאורפריט","description","shorttext"]),
- "category": ("קטגוריה", False, ["קטגוריה","קבוצתחומר","category","materialgroup"]),
- "qty": ("כמות", True, ["כמות","כמותהזמנה","כמותמוזמנת","qty","quantity","orderquantity","menge"]),
- "open_qty": ("כמות פתוחה", False, ["כמותפתוחה","יתרה","יתרתכמות","openqty","openquantity"]),
- "price": ("מחיר ליחידה", True, ["מחירליחידה","מחיריחידה","מחיר","מחירנטו","unitprice","netprice","price","netpr"]),
- "currency": ("מטבע", False, ["מטבע","מטח","currency","curr","waers"]),
- "order_date": ("תאריך הזמנה", False, ["תאריךהזמנה","תאריךמסמך","orderdate","documentdate","bedat"]),
- "due_date": ("מועד אספקה", False, ["מועדאספקה","תאריךאספקה","מועדמובטח","duedate","deliverydate","eindt"]),
- "received_date": ("תאריך קבלה", False, ["תאריךקבלה","תאריךקליטה","receiveddate","grdate"]),
- "pay_terms": ("תנאי תשלום", False, ["תנאיתשלום","paymentterms","termsofpayment","zterm"]),
+# ---------- זיהוי עמודות אוטומטי (כותרות בעברית ובאנגלית) ----------
+SCHEMA = {  # שדה: (תווית, כותרות אפשריות אחרי הסרת רווחים וסימנים)
+ "order": ("הזמנה", ["מספרמסמךרכש", "purchasingdocument"]),
+ "line": ("שורה", ["שורהבהזמנה", "itemnumberofpurchasingdocument"]),
+ "sched": ("שורת זימון", ["שורתזימון"]),
+ "line_desc": ("תיאור שורה", ["שורתהזמנהתיאור", "itemnumberofpurchasingdocumentdesc"]),
+ "supplier": ("ספק", ["ספק", "vendor"]),
+ "buyer": ("קניין", ["קבוצתרכש", "purchasinggroup"]),
+ "division": ("מינהל", ["מינהלקנייןתיאור", "minhaldesc"]),
+ "item_cat": ("קטגוריה", ["קטגוריתפריטבמסמךרכישהתיאור", "itemcategoryinpurchasingdocumentdesc"]),
+ "part": ('מק"ט יצרן', ["מספרחלקיצרן", "manufacturerpartnumber"]),
+ "desc": ("תיאור חומר", ["חומרתיאור", "materialdesc"]),
+ "open_date": ("תאריך הזמנה", ["תאריךפתיחהשורתהזמנתרכש", "purchasinglineopendate"]),
+ "due": ("אספקה חוזית", ["תאריךאספקהחוזי", "batchstatisticsdate"]),
+ "expected": ("אספקה צפויה", ["תאריךאספקהצפוי"]),
+ "requester": ("דורש", ["שםדורש"]),
+ "wbs": ("WBS", ["אלמנטwbsקוד"]),
+ "pay_terms": ("תנאי תשלום", ["תאורתנאיתשלום"]),
+ "open_qty": ('כמות עול"ב', ["כמותעולב"]),
+ "open_value": ('ערך עול"ב', ["ערךעולב"]),
+ "value": ("ערך רכש", ["ערךרכשחיצוני", "valueofexternallineorders"]),
 }
-NUM, DATES = ["qty","open_qty","price"], ["order_date","due_date","received_date"]
+REQUIRED = {"open": ["order", "supplier", "division", "part", "open_qty", "open_value"],
+            "hist": ["order", "supplier", "division", "value"]}
+LABELS = {k: v[0] for k, v in SCHEMA.items()} | {"unit": "מחיר יחידה"}
+DATES = ["open_date", "due", "expected"]
 norm = lambda s: re.sub(r"[^0-9a-zא-ת]", "", str(s).lower())
 
-def guess(columns):
+def detect(columns):
     cols = {norm(c): c for c in columns}
-    out, used = {}, set()
-    for k, (_, _, names) in FIELDS.items():
-        for n in map(norm, names):
-            if n in cols and cols[n] not in used:
-                out[k] = cols[n]; used.add(cols[n]); break
-    return out
+    return {k: cols[a] for k, (_, al) in SCHEMA.items() for a in al if a in cols}
 
-def clean(raw, mapping, source):
-    d = pd.DataFrame(index=raw.index)
-    for k in FIELDS:
-        d[k] = raw[mapping[k]] if mapping.get(k) else np.nan
-    for k in NUM:
-        d[k] = pd.to_numeric(d[k].astype(str).str.replace(r"[^\d.\-]", "", regex=True), errors="coerce")
-    for k in DATES:
-        iso = d[k].astype(str).str.match(r"^\d{4}-")
-        d[k] = pd.to_datetime(d[k].where(iso), errors="coerce").fillna(
-               pd.to_datetime(d[k].where(~iso), errors="coerce", dayfirst=True, format="mixed"))
-    for k in set(FIELDS) - set(NUM) - set(DATES):
-        d[k] = d[k].fillna("").astype(str).str.strip().str.replace(r"\.0$", "", regex=True)
-    d["source"] = source
-    # בדוח הזמנות פתוחות ללא עמודת יתרה, כל הכמות נחשבת פתוחה
-    if source == "open" and not mapping.get("open_qty"): d["open_qty"] = d["qty"]
-    d["open_qty"] = d["open_qty"].fillna(0)
-    return d[(d.part != "") & (d.supplier != "")]
+def prepare(raw):
+    """מחזיר (סוג, טבלה) או (None, None) אם הגיליון אינו אחד משני הדוחות."""
+    m = detect(raw.columns)
+    kind = next((k for k, req in REQUIRED.items() if all(f in m for f in req)), None)
+    if not kind: return None, None
+    d = pd.DataFrame({k: raw[c] for k, c in m.items()})
+    for k in d.columns:
+        if k in ("open_qty", "open_value", "value"):
+            d[k] = pd.to_numeric(d[k], errors="coerce").astype("float64")
+        elif k in DATES:
+            s = d[k]
+            d[k] = s if pd.api.types.is_datetime64_any_dtype(s) else pd.to_datetime(s.astype(str), format="%d.%m.%Y", errors="coerce")
+        else:
+            d[k] = d[k].fillna("").astype(str).str.strip().replace({"#": "", "אינו מוקצה": "", "nan": ""})
+    for k in SCHEMA:
+        if k not in d.columns:
+            d[k] = pd.NaT if k in DATES else np.nan if k in ("open_qty", "open_value", "value") else ""
+    return kind, d
 
-@st.cache_data
-def demo():
+@st.cache_data(show_spinner="טוען ומזהה את הדוח...", max_entries=4)
+def parse_file(name, content):
+    if name.lower().endswith(".csv"):
+        try: sheets = {"csv": pd.read_csv(io.BytesIO(content), encoding="utf-8-sig")}
+        except UnicodeDecodeError: sheets = {"csv": pd.read_csv(io.BytesIO(content), encoding="cp1255")}
+    else:
+        sheets = pd.read_excel(io.BytesIO(content), sheet_name=None, engine="calamine")
+    out, skipped = {"open": [], "hist": []}, []
+    for sh, raw in sheets.items():
+        kind, d = prepare(raw)
+        if kind: out[kind].append(d)
+        else: skipped.append(f"{sh}: {', '.join(map(str, raw.columns[:8]))}")
+    return out, skipped
+
+@st.cache_resource(show_spinner="מעבד נתונים...", max_entries=2)
+def build(files):
+    got, notes = {"open": [], "hist": []}, []
+    for name, content in files:
+        out, skipped = parse_file(name, content)
+        for k in got: got[k] += out[k]
+        notes += [f"{name} / {s}" for s in skipped]
+    empty_frame = lambda: prepare(pd.DataFrame(columns=[v[1][0] for v in SCHEMA.values()]))[1]
+    op = pd.concat(got["open"], ignore_index=True) if got["open"] else empty_frame()
+    hi = pd.concat(got["hist"], ignore_index=True) if got["hist"] else empty_frame()
+    # מחיר יחידה מחושב: ערך עול"ב חלקי כמות עול"ב (רק כששניהם חיוביים)
+    ok = (op.open_qty > 0) & (op.open_value > 0)
+    op["unit"] = (op.open_value / op.open_qty).where(ok)
+    # תאריך הזמנה לשורה פתוחה נלקח מדוח הפרט לפי הזמנה + שורה
+    if len(op) and len(hi):
+        key = ["order", "line"]
+        dates = hi.loc[hi.order.isin(op.order), key + ["open_date"]].drop_duplicates(key)
+        op["open_date"] = op[key].merge(dates, on=key, how="left").open_date.values
+    for d in (op, hi):
+        for c in ("supplier", "division", "item_cat", "buyer", "pay_terms"):
+            d[c] = d[c].astype("category")
+    hi = hi[["order", "line", "supplier", "buyer", "division", "item_cat", "part", "desc", "open_date", "value"]]
+    return op, hi, notes
+
+def demo_files():
     r = np.random.default_rng(7)
-    sup = [("S100","ספק לדוגמה א'","שוטף+60"),("S200","ספק לדוגמה ב'","שוטף+90"),("S300","ספק לדוגמה ג'","שוטף+30"),("S400","ספק לדוגמה ד'","שוטף+60")]
-    parts = [("CON-M18","מחבר עגול M18","מחברים",12),("CAP-100","קבל 100uF","רכיבים",2),("RF-AMP7","מגבר RF","RF",180),
-             ("PCB-X2","מעגל מודפס","מעגלים",45),("CBL-09","צמת כבלים","כבלים",60),("FPGA-S6","רכיב FPGA","רכיבים",95)]
-    divs = ["מינהל א'","מינהל ב'","מינהל ג'"]
-    rows = []
-    for i in range(420):
-        s, p, dv = sup[r.integers(4)], parts[r.integers(6)], divs[r.integers(3)]
-        od = TODAY - pd.Timedelta(days=int(r.integers(5, 1500)))
+    sup = ["S100- ספק לדוגמה א'", "S200- ספק לדוגמה ב'", "S300- ספק לדוגמה ג'"]
+    parts = [("CON-M18", "מחבר עגול", 12), ("CAP-100", "קבל", 2), ("RF-AMP7", "מגבר RF", 180), ("PCB-X2", "מעגל מודפס", 45)]
+    o, h = [], []
+    for i in range(300):
+        s, p, dv = sup[r.integers(3)], parts[r.integers(4)], ["מינהל א'", "מינהל ב'", "מינהל ג'"][r.integers(3)]
+        od = TODAY - pd.Timedelta(days=int(r.integers(5, 1000)))
         due = od + pd.Timedelta(days=int(r.integers(30, 200)))
-        q = int(r.integers(1, 40)) * 50
-        is_open = od > TODAY - pd.Timedelta(days=260) and r.random() < .6
-        rows.append(dict(order=f"PO-{470000+i}", line="10", supplier_code=s[0], supplier=s[1], division=dv, buyer=f"קניין {r.integers(1,6)}",
-            part=p[0], mfr_part="", desc=p[1], category=p[2], qty=q, open_qty=q if is_open else 0, price=round(p[3]*r.uniform(.85,1.2),2), currency="USD",
-            order_date=od, due_date=due, received_date=pd.NaT if is_open else due + pd.Timedelta(days=int(r.integers(-12, 9))),
-            pay_terms=s[2] if r.random() < .85 else "שוטף+45", source="demo"))
-    return pd.DataFrame(rows)
+        q = int(r.integers(1, 40)) * 10
+        v = round(q * p[2] * r.uniform(.85, 1.2), 2)
+        base = {"מספר מסמך רכש": f"PO{i}", "שורה בהזמנה": 1, "ספק": s, "קבוצת רכש": "A1- קניין", "מינהל קניין- תיאור": dv,
+                "מספר חלק יצרן": p[0], "חומר- תיאור": p[1]}
+        h.append(base | {"תאריך פתיחה שורת הזמנת רכש": od, "ערך רכש חיצוני": v})
+        if i % 3 == 0:
+            o.append(base | {'כמות עול"ב': q, 'ערך עול"ב': v, "תאריך אספקה חוזי": due, "תאריך אספקה צפוי": due + pd.Timedelta(days=int(r.integers(0, 3))*15),
+                             "תאור תנאי תשלום": ["60 ימים", "90 ימים"][r.integers(2)]})
+    files = []
+    for name, rows in (("demo_open.csv", o), ("demo_hist.csv", h)):
+        d = pd.DataFrame(rows)
+        for c in d.columns:
+            if pd.api.types.is_datetime64_any_dtype(d[c]): d[c] = d[c].dt.strftime("%d.%m.%Y")
+        files.append((name, d.to_csv(index=False).encode("utf-8-sig")))
+    return tuple(files)
 
-def money(v): return "אין נתון" if pd.isna(v) else (f"${v/1e6:,.2f}M" if abs(v) >= 1e6 else f"${v:,.0f}")
-def usd(v): return "אין נתון" if pd.isna(v) else f"${v:,.2f}"
-def late(d): return (d.open_qty > 0) & (d.due_date < TODAY)
-def on_time(d):
-    x = d.dropna(subset=["received_date","due_date"])
-    return (np.nan, 0) if x.empty else ((x.received_date <= x.due_date).mean()*100, len(x))
+# ---------- עזרים ----------
+def money(v):
+    if pd.isna(v): return "אין נתון"
+    s = f"{v/1e9:,.2f}B" if abs(v) >= 1e9 else f"{v/1e6:,.2f}M" if abs(v) >= 1e6 else f"{v:,.0f}"
+    return s if not SIGN else f"{SIGN}{s}"
+def price(v): return "אין נתון" if pd.isna(v) else f"{SIGN}{v:,.2f}"
+def late(d): return d.due < TODAY
+def slip(d): return d.expected > d.due
 
 def kpis(items):
     for col, (label, value) in zip(st.columns(len(items)), items):
         col.markdown(f"<div class='kpi'><span>{label}</span><b>{html.escape(str(value))}</b></div>", unsafe_allow_html=True)
 
-def table(d, cols=None):
+def table(d, cols=None, limit=2000):
     d = d[cols] if cols else d
-    st.dataframe(d.rename(columns={k: v[0] for k, v in FIELDS.items()}), hide_index=True, width="stretch")
+    if len(d) > limit: st.caption(f"מוצגות {limit:,} מתוך {len(d):,} שורות.")
+    d = d.head(limit).copy()
+    for c in DATES:
+        if c in d: d[c] = d[c].dt.strftime("%d/%m/%Y")
+    st.dataframe(d.rename(columns=LABELS), hide_index=True, width="stretch")
 
 def open_table(d):
-    x = d[d.open_qty > 0].sort_values("due_date").copy()
-    x["סטטוס"] = np.where(late(x), "באיחור", "פתוחה")
-    x["due_date"] = x.due_date.dt.strftime("%d/%m/%Y")
-    table(x, ["order","division","supplier","part","desc","open_qty","price","currency","due_date","סטטוס"])
+    x = d.sort_values("due").copy()
+    x["סטטוס"] = np.where(late(x), "באיחור", np.where(slip(x), "צפוי אחרי החוזי", "בזמן"))
+    table(x, ["order", "line", "division", "supplier", "part", "desc", "open_qty", "open_value", "unit", "due", "expected", "סטטוס"])
 
-def by_year(d):
-    y = d.dropna(subset=["order_date"])
-    if y.empty: st.info("אין תאריכי הזמנה בנתונים."); return
-    st.bar_chart(y.groupby(y.order_date.dt.year.astype(str)).value_usd.sum(), color=BLUE, x_label="שנה", y_label="USD")
+def by_year(h):
+    y = h.dropna(subset=["open_date"])
+    if y.empty: st.info("אין בדוח הפרט נתונים להצגה."); return
+    st.bar_chart(y.groupby(y.open_date.dt.year.astype(str)).value.sum(), color=BLUE, x_label="שנה", y_label="ערך רכש")
+
+def top(d, col, val, n=10):
+    return d.groupby(col, observed=True)[val].sum().sort_values(ascending=False).head(n)
 
 def part_stats(d):
-    x = d.dropna(subset=["price_usd","qty"])
-    x = x[(x.qty > 0) & (x.price_usd > 0)]
+    x = d[d.unit.notna()]
     if x.empty: return None
-    w = x.groupby("division").apply(lambda g: pd.Series({
-        "מחיר ממוצע משוקלל": np.average(g.price_usd, weights=g.qty), "מחיר מינימלי": g.price_usd.min(),
-        "כמות": g.qty.sum(), "כמות פתוחה": g.open_qty.sum(), "הזמנות": g.order.nunique()}), include_groups=False)
-    last = x.sort_values("order_date", na_position="first").iloc[-1].price_usd
-    return dict(avg=np.average(x.price_usd, weights=x.qty), mn=x.price_usd.min(), mx=x.price_usd.max(), last=last, by_div=w.reset_index())
+    g = x.groupby("division", observed=True).agg(v=("open_value", "sum"), q=("open_qty", "sum"), mn=("unit", "min"), n=("order", "nunique"))
+    by = pd.DataFrame({"division": g.index.astype(str), "מחיר ממוצע משוקלל": (g.v / g.q).round(4).values, "מחיר מינימלי": g.mn.round(4).values,
+                       'כמות עול"ב': g.q.values, "הזמנות": g.n.values})
+    dated = x.dropna(subset=["open_date"]).sort_values("open_date")
+    return dict(avg=x.open_value.sum() / x.open_qty.sum(), mn=x.unit.min(), mx=x.unit.max(),
+                last=dated.unit.iloc[-1] if len(dated) else np.nan, by_div=by)
 
-def supplier_insights(d, all_d):
+def supplier_insights(o, h):
     out = []
-    shared = d[d.open_qty > 0].groupby("part").division.nunique()
-    if (shared >= 2).any(): out.append(f"{int((shared>=2).sum())} מק\"טים פתוחים בשני מינהלים או יותר: לבדוק איחוד והסכם מסגרת.")
-    terms = sorted(set(d.pay_terms) - {""})
-    if len(terms) > 1: out.append(f"תנאי תשלום שונים מול אותו ספק ({', '.join(terms)}): להשוות ולדרוש את הטוב ביותר.")
-    if late(d).any(): out.append(f"{d[late(d)].order.nunique()} הזמנות באיחור: להעלות במשא ומתן.")
-    gaps = []
-    for p, g in d.groupby("part"):
-        a = g.groupby("division").price_usd.median().dropna()
-        if len(a) > 1 and a.min() > 0 and a.max()/a.min() > 1.1: gaps.append(p)
-    if gaps: out.append(f"פער מחיר חציוני מעל 10% בין מינהלים ב־{len(gaps)} מק\"טים, למשל {', '.join(gaps[:3])}.")
-    total = all_d.value_usd.sum()
-    if total and d.value_usd.sum()/total > .25: out.append("ריכוזיות גבוהה מול הספק: לבחון מקור חלופי.")
+    if len(o):
+        shared = o[o.part != ""].groupby("part").division.nunique()
+        if (shared >= 2).any(): out.append(f"{int((shared >= 2).sum()):,} מק\"טים פתוחים בשני מינהלים או יותר: מועמדים להסכם מסגרת.")
+        terms = sorted(set(o.pay_terms.astype(str)) - {""})
+        if len(terms) > 1: out.append(f"{len(terms)} תנאי תשלום שונים בהזמנות הפתוחות: להשוות ולדרוש את הטוב ביותר.")
+        if late(o).any(): out.append(f"{o[late(o)].order.nunique():,} הזמנות שעבר מועדן החוזי: להעלות במשא ומתן.")
+        if slip(o).any(): out.append(f"{o[slip(o)].order.nunique():,} הזמנות שמועדן הצפוי מאוחר מהחוזי.")
+        x = o[o.unit.notna() & (o.part != "")]
+        if len(x):
+            a = x.groupby(["part", "division"], observed=True).unit.median().groupby("part").agg(["min", "max", "size"])
+            gaps = a[(a["size"] > 1) & (a["max"] > a["min"] * 1.1)].index
+            if len(gaps): out.append(f"פער מחיר מעל 10% בין מינהלים ב־{len(gaps):,} מק\"טים, למשל {', '.join(gaps[:3])}.")
+    if len(h):
+        y = h.dropna(subset=["open_date"]).groupby(h.open_date.dt.year).value.sum()
+        if len(y) > 1: out.append("היקף לפי שנים: " + " | ".join(f"{int(k)}: {money(v)}" for k, v in y.items()))
     return out or ["לא זוהו חריגות לפי הכללים הקיימים."]
 
 def make_docx(title, sections):
     doc = Document()
     def rtl(p):
-        p.alignment = WD_ALIGN_PARAGRAPH.LEFT  # בפסקה דו-כיוונית LEFT מיושר לימין
+        p.alignment = WD_ALIGN_PARAGRAPH.LEFT
         p._p.get_or_add_pPr().insert_element_before(OxmlElement("w:bidi"), "w:jc")
         for run in p.runs:
             rp = run._r.get_or_add_rPr(); rp.append(OxmlElement("w:rtl"))
@@ -152,45 +208,45 @@ def make_docx(title, sections):
         for line in lines: rtl(doc.add_paragraph(str(line), style="List Bullet"))
     b = io.BytesIO(); doc.save(b); return b.getvalue()
 
-def brief(name, d, all_d, offer=None):
-    ot, n = on_time(d)
-    s = [("שורה תחתונה", supplier_insights(d, all_d)),
-         ("היקף פעילות", [f"היקף מצטבר: {money(d.value_usd.sum())}", f"הזמנות: {d.order.nunique()}",
-                          f"הזמנות פתוחות: {d[d.open_qty>0].order.nunique()}", f"מינהלים: {', '.join(sorted(set(d.division)))}"]),
-         ("ביצועים", [f"עמידה במועדים: {ot:.0f}% (לפי {n} שורות)" if n else "אין נתוני קבלה", f"שורות באיחור: {int(late(d).sum())}"]),
-         ("תנאים", [f"תנאי תשלום קיימים: {', '.join(sorted(set(d.pay_terms)-{''})) or 'אין נתון'}"])]
+def brief(name, o, h, offer=None):
+    s = [("שורה תחתונה", supplier_insights(o, h)),
+         ("היקף פעילות", [f"ערך רכש בדוח הפרט: {money(h.value.sum())}", f"הזמנות בדוח הפרט: {h.order.nunique():,}",
+                          f"ערך עול\"ב: {money(o.open_value.sum())}", f"הזמנות פתוחות: {o.order.nunique():,}",
+                          f"מינהלים: {', '.join(sorted(set(h.division.astype(str)) | set(o.division.astype(str))))}"]),
+         ("תנאי תשלום", sorted(set(o.pay_terms.astype(str)) - {""}) or ["אין נתון"]),
+         ("שאלות לספק", ["מהן מדרגות המחיר לכמות מאוחדת?", "האם אפשר להחיל את תנאי התשלום הטובים ביותר על כל המינהלים?", "מה תוקף ההצעה ומה זמן האספקה?"])]
     if offer: s.insert(1, ("ההצעה הנבדקת", offer))
-    s.append(("שאלות לספק", ["מהן מדרגות המחיר לכמות מאוחדת?", "האם אפשר להחיל את תנאי התשלום הטובים ביותר על כל המינהלים?", "מה תוקף ההצעה ומה זמן האספקה?"]))
     return make_docx(f"תיק משא ומתן - {name}", s)
 
-def answer(q, d):
+def answer(q, o, h, parts):
     """מענה מבוסס כללים על הנתונים המקומיים בלבד (לא מודל שפה)."""
-    nq = norm(q)
-    def find(col):
-        hits = [v for v in d[col].unique() if len(norm(v)) > 2 and norm(v) in nq]
-        return max(hits, key=len) if hits else None
-    part, sup, div = find("part"), find("supplier"), find("division")
-    if not (part or sup or div):
-        return "ציין שם ספק, מק\"ט או מינהל כפי שהם מופיעים בנתונים.", None
-    x, scope = d, []
+    nq, up = norm(q), q.upper()
+    tokens = [t.strip(".?,:\"'") for t in re.split(r"\s+", up)]
+    part = next((parts[t] for t in tokens if t in parts and len(t) > 2), None)
+    sups = sorted(set(h.supplier.astype(str)) | set(o.supplier.astype(str)))
+    def sup_hit(s):
+        code, _, name = s.partition("- ")
+        return code.upper() in tokens or (len(norm(name)) > 3 and norm(name) in nq)
+    sup = max((s for s in sups if s and sup_hit(s)), key=len, default=None)
+    div = max((v for v in o.division.astype(str).unique() if len(norm(v)) > 2 and norm(v) in nq), key=len, default=None)
+    if not (part or sup or div): return "ציין שם או קוד ספק, מק\"ט יצרן או מינהל כפי שהם מופיעים בדוחות.", None
+    scope = []
     for col, v in (("part", part), ("supplier", sup), ("division", div)):
-        if v: x = x[x[col] == v]; scope.append(v)
-    if x.empty: return "לא נמצאו נתונים לצירוף הזה.", None
+        if v: o, h = o[o[col] == v], h[h[col] == v]; scope.append(v)
+    if o.empty and h.empty: return "לא נמצאו נתונים לצירוף הזה.", None
     head = " · ".join(scope)
-    rest = q
-    for v in scope: rest = rest.replace(v, "")
-    m = re.search(r"(?:\$|מחיר(?: של)?|הצעה(?: של)?)\s*\$?\s*(\d+(?:\.\d+)?)", rest) or re.search(r"(\d+(?:\.\d+)?)\s*(?:\$|דולר)", rest)
+    rest = up
+    for v in scope: rest = rest.replace(v.upper(), "")
+    m = re.search(r"(?:מחיר(?: של)?|הצעה(?: של)?|[$₪€])\s*[$₪€]?\s*(\d+(?:\.\d+)?)", rest) or re.search(r"(\d+(?:\.\d+)?)\s*(?:[$₪€]|דולר|שקל)", rest)
     if part and m:
-        s = part_stats(x)
-        if s:
-            o = float(m.group(1)); gap = (o/s["avg"]-1)*100
-            v = "טוב" if o <= s["mn"]*1.02 else "סביר" if gap <= 5 else "גבוה"
-            return (f"**{head}: המחיר {v}.** {usd(o)} מול ממוצע {usd(s['avg'])} ({gap:+.1f}%), מינימום {usd(s['mn'])}, אחרון {usd(s['last'])}. "
-                    "ההשוואה לא מנטרלת הבדלי כמות.", s["by_div"].round(2))
-    op = x[x.open_qty > 0]
-    return (f"**{head}:** {op.order.nunique()} הזמנות פתוחות, מהן {x[late(x)].order.nunique()} באיחור. "
-            f"היקף מצטבר {money(x.value_usd.sum())}.",
-            op[["order","division","supplier","part","open_qty","due_date"]].sort_values("due_date").head(20))
+        s = part_stats(o)
+        if not s: return f"**{head}:** אין בדוח העול\"ב מחיר יחידה למק\"ט הזה.", None
+        x = float(m.group(1)); gap = (x / s["avg"] - 1) * 100
+        v = "טוב" if x <= s["mn"] * 1.02 else "סביר" if gap <= 5 else "גבוה"
+        return (f"**{head}: המחיר {v}.** {price(x)} מול ממוצע {price(s['avg'])} ({gap:+.1f}%), מינימום {price(s['mn'])}. ההשוואה לא מנטרלת הבדלי כמות.", s["by_div"])
+    cols = ["order", "division", "supplier", "part", "open_qty", "unit", "due"]
+    return (f"**{head}:** {o.order.nunique():,} הזמנות פתוחות בערך {money(o.open_value.sum())}, מהן {o[late(o)].order.nunique():,} באיחור. "
+            f"ערך רכש בדוח הפרט: {money(h.value.sum())}.", o[cols].sort_values("due").head(30))
 
 # ---------- מחירי שוק חיים (Mouser / DigiKey) ----------
 # זה החלק היחיד שיוצא לרשת: נשלחים רק מק"ט יצרן וכמות, ורק בלחיצה על "חפש".
@@ -354,7 +410,7 @@ def read_table(f, **kw):
     try: return pd.read_csv(f, encoding="utf-8-sig", **kw)
     except UnicodeDecodeError: f.seek(0); return pd.read_csv(f, encoding="cp1255", **kw)
 
-def market_tab(data):
+def market_tab(data, parts, to_usd):
     st.warning('החיפוש שולח מק"ט יצרן וכמות ל־Mouser ול־DigiKey. אין להזין מק"טים מסווגים או של פרויקט רגיש. ודא אישור אבטחת מידע.')
     with st.expander("חיבורי ספקים (מפתחות API)"):
         c1, c2 = st.columns(2)
@@ -394,9 +450,10 @@ def market_tab(data):
             except Exception as exc:
                 st.error(f"שגיאה בקריאת הקובץ: {exc}")
     else:
-        known = sorted(set(data.mfr_part) - {""})
-        if not known: st.info('אין בנתונים עמודת "מק\"ט יצרן". מפה אותה בסרגל הצד. מק"ט פנימי לא נשלח לספקים.')
-        items = [(p, default_qty) for p in st.multiselect('בחר מק"טי יצרן', known)]
+        term = st.text_input('חיפוש מק"ט יצרן (לפחות 3 תווים)', key="mkterm")
+        hits = [p for p in parts if term.upper() in p.upper()][:200] if len(term) >= 3 else []
+        picked = st.multiselect('בחר מק"טים', sorted(set(hits) | set(st.session_state.get("mkpick", []))), key="mkpick")
+        items = [(p, default_qty) for p in picked]
     if items: st.caption(f"{len(set(items))} שורות לחיפוש")
 
     if st.button("🔎 חפש מחירים חיים", type="primary"):
@@ -431,16 +488,17 @@ def market_tab(data):
         st.caption("המחירים לא כוללים משלוח ומסים, ואינם בהכרח תנאים שסוכמו. מטבעות שונים לא מושווים.")
         # השוואה להיסטוריה הפנימית (USD בלבד), מקומית
         cmp_rows = []
-        for _, r in best[best.Currency == "USD"].iterrows():
+        if not to_usd: st.info("כדי להשוות להיסטוריה הפנימית, בחר בסרגל הצד את מטבע הדוחות ושער לדולר.")
+        for _, r in best[(best.Currency == "USD") & bool(to_usd)].iterrows():
             key = str(r["Requested MPN"]).casefold()
-            own = data[(data.mfr_part.str.casefold() == key) | (data.part.str.casefold() == key)]
+            own = data[data.part.str.casefold() == key]
             stats = None if own.empty else part_stats(own)
             if stats:
                 q = r["Quantity requested"]
                 cmp_rows.append({'מק"ט יצרן': r["Requested MPN"], "ספק בשוק": r["Supplier"], "מחיר שוק": r["Unit price"],
-                                 "ממוצע פנימי": round(stats["avg"], 4), "מינימום פנימי": round(stats["mn"], 4),
-                                 "פער מול ממוצע %": round((r["Unit price"] / stats["avg"] - 1) * 100, 1) if stats["avg"] else None,
-                                 "הפרש על הכמות USD": round((stats["avg"] - r["Unit price"]) * q, 2)})
+                                 "ממוצע פנימי USD": round(stats["avg"] * to_usd, 4), "מינימום פנימי USD": round(stats["mn"] * to_usd, 4),
+                                 "פער מול ממוצע %": round((r["Unit price"] / (stats["avg"] * to_usd) - 1) * 100, 1) if stats["avg"] else None,
+                                 "הפרש על הכמות USD": round((stats["avg"] * to_usd - r["Unit price"]) * q, 2)})
         if cmp_rows:
             st.subheader("שוק מול מה ששילמנו"); table(pd.DataFrame(cmp_rows))
             st.caption("הפרש חיובי: מחיר השוק נמוך מהממוצע הפנימי. לא מנוטרלים הבדלי כמות ותנאים.")
@@ -467,156 +525,150 @@ h1,h2,h3{{color:{NAVY}!important}}
 <div class="head"><img class="i" src="data:image/png;base64,{ICON}"><div><b>Gossip <em>Buyer</em></b><br><small>Know more. Buy smarter.</small></div>
 <img class="l" src="data:image/png;base64,{LOGO}"></div>""", unsafe_allow_html=True)
 
-def load():
-    frames = []
-    for src, label in (("open", "דוח הזמנות פתוחות"), ("hist", "דוח פירוט / היסטוריה")):
-        f = st.sidebar.file_uploader(label, type=["xlsx","xls","csv"], key=src)
-        if not f: continue
-        raw = read_table(f, **({"dtype": str} if f.name.lower().endswith(".csv") else {}))
-        g = guess(raw.columns)
-        missing = [FIELDS[k][0] for k in FIELDS if FIELDS[k][1] and k not in g]
-        mapping = {}
-        with st.sidebar.expander(f"מיפוי עמודות - {label}", expanded=bool(missing)):
-            opts = ["—"] + list(raw.columns)
-            for k, (lab, req, _) in FIELDS.items():
-                v = st.selectbox(lab + (" *" if req else ""), opts, index=opts.index(g[k]) if k in g else 0, key=f"{src}_{k}")
-                mapping[k] = None if v == "—" else v
-        need = [FIELDS[k][0] for k in FIELDS if FIELDS[k][1] and not mapping[k]]
-        if need: st.sidebar.error("חסר מיפוי: " + ", ".join(need)); continue
-        frames.append(clean(raw, mapping, src))
-    if not frames: return demo().copy(), True
-    d = pd.concat(frames, ignore_index=True)
-    # שורה שמופיעה בשני הדוחות נספרת פעם אחת (דוח הפתוחות קודם)
-    if len(frames) > 1:
-        key = ["order","line","part"]
-        opened = set(map(tuple, d[d.source == "open"][key].values))
-        d = d[(d.source == "open") | ~pd.Series(list(map(tuple, d[key].values)), index=d.index).isin(opened)]
-    return d.reset_index(drop=True), False
+def collect():
+    st.sidebar.header("נתונים")
+    ups = st.sidebar.file_uploader('גרור לכאן את שני הדוחות (פרט ועול"ב)', type=["xlsx", "xlsb", "xls", "csv"], accept_multiple_files=True)
+    if ups: return tuple((f.name, f.getvalue()) for f in ups), False
+    folder = Path(__file__).parent / "data"
+    local = [p for p in sorted(folder.glob("*")) if p.suffix.lower() in (".xlsx", ".xlsb", ".xls", ".csv") and not p.name.startswith("~")] if folder.is_dir() else []
+    if local: return tuple((p.name, p.read_bytes()) for p in local), False
+    return demo_files(), True
 
-st.sidebar.header("נתונים")
-data, is_demo = load()
-if data.empty: st.error("לא נמצאו שורות תקינות. בדוק את מיפוי העמודות."); st.stop()
+files, is_demo = collect()
+op, hist, notes = build(files)
+for n in notes: st.sidebar.warning("גיליון שלא זוהה: " + n)
+if op.empty and hist.empty: st.error("לא זוהה אף אחד משני הדוחות. בדוק שכותרות העמודות בשורה הראשונה."); st.stop()
+if not is_demo:
+    st.sidebar.success(f'עול"ב: {len(op):,} שורות · פרט: {len(hist):,} שורות')
+    if op.empty: st.warning('לא נטען דוח עול"ב, ולכן אין מחירי יחידה והזמנות פתוחות.')
+    if hist.empty: st.warning("לא נטען דוח פרט, ולכן אין היקפי רכש.")
+cur = st.sidebar.selectbox("מטבע הדוחות", ["לא צוין", "$", "₪", "€"])
+SIGN = "" if cur == "לא צוין" else cur
+to_usd = 1.0 if cur == "$" else st.sidebar.number_input(f"1 {cur} = ? USD", min_value=0.0, format="%.4f") if SIGN else 0.0
+if is_demo: st.info('מוצגים נתוני הדגמה. טען את דוח הפרט ואת דוח העול"ב בסרגל הצד.')
+LABELS["unit"] = f"מחיר יחידה {SIGN}".strip()
 
-# המרת מטבע
-curr = data.currency.str.upper().replace({"": "USD", "$": "USD", "₪": "ILS", "NIS": "ILS", 'ש"ח': "ILS", "€": "EUR"})
-rates = {"USD": 1.0}
-others = sorted(set(curr) - {"USD"})
-if others:
-    with st.sidebar.expander("שערי המרה ל־USD", expanded=True):
-        for c in others:
-            v = st.number_input(f"1 {c} = ? USD", min_value=0.0, value=0.0, format="%.4f", key="fx"+c)
-            rates[c] = v or np.nan
-    if any(pd.isna(rates[c]) for c in others): st.warning("חסרים שערי המרה. שורות במטבעות האלה לא נכללות בסכומים ובמחירים.")
-data["price_usd"] = data.price * curr.map(rates)
-data["value_usd"] = data.price_usd * data.qty
-if is_demo: st.info("מוצגים נתוני הדגמה. טען דוחות בסרגל הצד כדי לעבוד על נתונים אמיתיים.")
+@st.cache_data(max_entries=2)
+def part_index(files):
+    o, h, _ = build(files)
+    d = pd.concat([o[["part", "desc"]], h[["part", "desc"]]]).query("part != ''").drop_duplicates("part")
+    return dict(zip(d.part, d.desc))
+descs = part_index(files)
+suppliers = sorted((set(hist.supplier.astype(str)) | set(op.supplier.astype(str))) - {""})
+divisions = sorted((set(hist.division.astype(str)) | set(op.division.astype(str))) - {""})
 
 tabs = st.tabs(["🏠 דשבורד", "🏭 ספק", '🔩 מק"ט', "🏢 מינהל רכש", "🤝 איחוד ביקושים", "💬 צ'אט", "🌐 מחירי שוק"])
 
 with tabs[0]:
-    op = data[data.open_qty > 0]
-    shared = op.groupby("part").division.nunique()
-    terms = data[data.pay_terms != ""].groupby("supplier").pay_terms.nunique()
-    kpis([("הזמנות פתוחות", f"{op.order.nunique():,}"), ("הזמנות באיחור", f"{data[late(data)].order.nunique():,}"),
-          ('מק"טים פתוחים ב־2+ מינהלים', f"{(shared>=2).sum():,}"), ("ספקים עם תנאי תשלום שונים", f"{(terms>1).sum():,}")])
+    shared = op[op.part != ""].groupby("part").division.nunique()
+    terms = op[op.pay_terms.astype(str) != ""].groupby("supplier", observed=True).pay_terms.nunique()
+    kpis([("הזמנות פתוחות", f"{op.order.nunique():,}"), ('ערך עול"ב', money(op.open_value.sum())), ("באיחור (מועד חוזי)", f"{op[late(op)].order.nunique():,}")])
+    kpis([("צפוי אחרי החוזי", f"{op[slip(op)].order.nunique():,}"), ('מק"טים פתוחים ב־2+ מינהלים', f"{(shared >= 2).sum():,}"), ("ספקים עם תנאי תשלום שונים", f"{(terms > 1).sum():,}")])
     a, b = st.columns(2)
-    with a: st.subheader("הזמנות פתוחות לפי מינהל"); st.bar_chart(op.groupby("division").order.nunique(), color=BLUE, horizontal=True)
-    with b: st.subheader("היקף רכש לפי שנה"); by_year(data)
-    st.subheader("10 הספקים המובילים (USD)")
-    table(data.groupby("supplier").agg(היקף=("value_usd","sum"), הזמנות=("order","nunique"), מינהלים=("division","nunique"))
-          .sort_values("היקף", ascending=False).head(10).round(0).reset_index())
+    with a: st.subheader('ערך עול"ב לפי מינהל'); st.bar_chart(top(op, "division", "open_value", 15).rename_axis("מינהל"), color=BLUE, horizontal=True)
+    with b: st.subheader("ערך רכש לפי שנה"); by_year(hist)
+    st.subheader("10 הספקים המובילים לפי ערך רכש")
+    t = top(hist, "supplier", "value"); table(pd.DataFrame({"supplier": t.index.astype(str), "value": t.values.round(0)}))
 
 with tabs[1]:
-    codes = data.drop_duplicates("supplier").set_index("supplier").supplier_code
-    name = st.selectbox("חיפוש ספק לפי שם או קוד", sorted(data.supplier.unique()), index=None,
-                        format_func=lambda s: f"{s}  ({codes[s]})" if codes[s] else s, placeholder="הקלד שם או קוד")
+    name = st.selectbox("חיפוש ספק לפי שם או קוד", suppliers, index=None, placeholder="הקלד שם או קוד", key="sup")
     if name:
-        d = data[data.supplier == name]; ot, n = on_time(d)
-        kpis([("היקף מצטבר", money(d.value_usd.sum())), ("הזמנות", d.order.nunique()), ("פתוחות", d[d.open_qty>0].order.nunique()),
-              ("עמידה במועדים", f"{ot:.0f}%" if n else "אין נתון"), ("שורות באיחור", int(late(d).sum()))])
+        o, h = op[op.supplier == name], hist[hist.supplier == name]
+        kpis([("ערך רכש", money(h.value.sum())), ("הזמנות", f"{h.order.nunique():,}"), ('ערך עול"ב', money(o.open_value.sum())),
+              ("פתוחות", f"{o.order.nunique():,}"), ("באיחור", f"{o[late(o)].order.nunique():,}")])
         st.subheader("תובנות והמלצות")
-        for i in supplier_insights(d, data): st.markdown("✔️ " + i)
-        a, b = st.columns([2, 1])
-        with a: st.subheader("היקף לפי שנים"); by_year(d)
+        for i in supplier_insights(o, h): st.markdown("✔️ " + i.replace("$", "\\$"))
+        a, b = st.columns(2)
+        with a: st.subheader("ערך רכש לפי שנים"); by_year(h)
         with b:
-            st.subheader("תנאים לפי מינהל")
-            table(d.sort_values("order_date").groupby("division").tail(1)[["division","pay_terms","currency","order_date"]]
-                  .assign(order_date=lambda x: x.order_date.dt.strftime("%d/%m/%Y")))
-        st.subheader("הזמנות פעילות"); open_table(d)
+            st.subheader("לפי מינהל")
+            t = top(h, "division", "value", 30); table(pd.DataFrame({"division": t.index.astype(str), "value": t.values.round(0)}))
+        if len(o):
+            st.subheader("תנאי תשלום בהזמנות הפתוחות")
+            table(o.groupby(["division", "pay_terms"], observed=True).order.nunique().reset_index(name="הזמנות"))
+        st.subheader("הזמנות פעילות"); open_table(o)
         x, y = st.columns(2)
-        x.download_button("📄 הורד תיק משא ומתן (Word)", brief(name, d, data), f"negotiation_{norm(name)}.docx")
-        y.link_button("🌐 חיפוש אתר הספק (שם הספק בלבד נשלח)", "https://www.google.com/search?q=" + quote_plus(name))
+        x.download_button("📄 תיק משא ומתן (Word)", brief(name, o, h), "negotiation.docx")
+        y.link_button("🌐 חיפוש אתר הספק (שם הספק בלבד נשלח)", "https://www.google.com/search?q=" + quote_plus(name.partition("- ")[2] or name))
 
 with tabs[2]:
-    desc = data.drop_duplicates("part").set_index("part").desc
-    part = st.selectbox('חיפוש מק"ט או תיאור', sorted(data.part.unique()), index=None,
-                        format_func=lambda p: f"{p} - {desc[p]}", placeholder='הקלד מק"ט')
+    term = st.text_input('חיפוש לפי מק"ט יצרן או תיאור (לפחות 3 תווים)', key="pterm")
+    part = None
+    if len(term) >= 3:
+        t = term.upper()
+        hits = sorted((p for p, ds in descs.items() if t in p.upper() or t in ds.upper()), key=lambda p: (p.upper() != t, p))
+        if not hits: st.info("לא נמצא.")
+        else: part = st.selectbox(f"{len(hits):,} תוצאות" + (" (מוצגות 200)" if len(hits) > 200 else ""), hits[:200], format_func=lambda p: f"{p} - {descs[p]}", key="part")
     if part:
-        d = data[data.part == part]; s = part_stats(d)
-        if not s: st.warning("אין נתוני מחיר וכמות תקינים למק\"ט.")
+        o, h = op[op.part == part], hist[hist.part == part]; s = part_stats(o)
+        kpis([("ערך רכש", money(h.value.sum())), ("הזמנות", f"{h.order.nunique():,}"), ('כמות עול"ב', f"{o.open_qty.sum():,.0f}"),
+              ("ספקים", len(set(h.supplier.astype(str)) | set(o.supplier.astype(str))))])
+        if not s: st.info('אין בדוח העול"ב מחיר יחידה למק"ט הזה. דוח הפרט כולל ערך בלי כמות, ולכן אי אפשר לגזור ממנו מחיר.')
         else:
-            kpis([("טווח מחיר", f"{usd(s['mn'])} - {usd(s['mx'])}"), ("ממוצע משוקלל", usd(s["avg"])), ("מחיר אחרון", usd(s["last"])),
-                  ("כמות פתוחה", f"{d.open_qty.sum():,.0f}"), ("ספקים", d.supplier.nunique())])
+            kpis([("טווח מחיר", f"{price(s['mn'])} - {price(s['mx'])}"), ("ממוצע משוקלל", price(s["avg"])), ("מחיר בהזמנה האחרונה", price(s["last"]))])
             st.subheader("בדיקת הצעת מחיר")
             c1, c2, c3, c4 = st.columns(4)
-            offer = c1.number_input("מחיר מוצע (USD)", min_value=0.0, step=0.5)
-            qty = c2.number_input("כמות", min_value=0, step=100)
-            tq = c3.number_input("כמות למדרגה הבאה", min_value=0, step=100)
+            offer = c1.number_input(f"מחיר מוצע {SIGN}", min_value=0.0, step=0.5, key="offer")
+            qty = c2.number_input("כמות", min_value=0, step=10)
+            tq = c3.number_input("כמות למדרגה הבאה", min_value=0, step=10)
             tp = c4.number_input("מחיר במדרגה (אם ידוע)", min_value=0.0, step=0.5)
             lines = []
             if offer:
-                gap = (offer/s["avg"]-1)*100
-                v = "טוב" if offer <= s["mn"]*1.02 else "סביר" if gap <= 5 else "גבוה"
-                {"טוב": st.success, "סביר": st.info, "גבוה": st.error}[v](f"המחיר {v}: {gap:+.1f}% מהממוצע המשוקלל, {(offer/s['mn']-1)*100:+.1f}% מהמינימום. ההשוואה לא מנטרלת הבדלי כמות.")
-                lines = [f'מק"ט {part}: הצעה {usd(offer)} לכמות {qty:,}', f"ממוצע {usd(s['avg'])}, מינימום {usd(s['mn'])}, אחרון {usd(s['last'])}"]
+                gap = (offer / s["avg"] - 1) * 100
+                v = "טוב" if offer <= s["mn"] * 1.02 else "סביר" if gap <= 5 else "גבוה"
+                {"טוב": st.success, "סביר": st.info, "גבוה": st.error}[v](f"המחיר {v}: {gap:+.1f}% מהממוצע המשוקלל. ההשוואה לא מנטרלת הבדלי כמות.")
+                lines = [f'מק"ט {part}: הצעה {price(offer)} לכמות {qty:,}', f"ממוצע {price(s['avg'])}, מינימום {price(s['mn'])}"]
                 if tq > qty > 0:
-                    msg = f"חסרות {tq-qty:,} יחידות למדרגה."
-                    if 0 < tp < offer: msg += f" במדרגה: חיסכון {money((offer-tp)*qty)} על הכמות שלך, ותוספת עלות כוללת {money(tq*tp-qty*offer)}."
-                    st.write(msg + " אין להגדיל כמות בלי ביקוש מאומת."); lines.append(msg)
-            st.subheader("השוואה בין מינהלים"); table(s["by_div"].round(2))
+                    msg = f"חסרות {tq - qty:,} יחידות למדרגה."
+                    if 0 < tp < offer: msg += f" במדרגה: חיסכון {money((offer - tp) * qty)} על הכמות שלך, ותוספת עלות כוללת {money(tq * tp - qty * offer)}."
+                    st.write(msg.replace("$", "\\$") + " אין להגדיל כמות בלי ביקוש מאומת."); lines.append(msg)
+            st.subheader("השוואה בין מינהלים"); table(s["by_div"])
+            x = o[o.unit.notna()]
             st.subheader("ספקים")
-            table(d.groupby("supplier").agg(**{"מחיר מינימלי":("price_usd","min"), "מחיר חציוני":("price_usd","median"), "הזמנות":("order","nunique")}).round(2).reset_index())
-            h = d.dropna(subset=["order_date","price_usd"])
-            if not h.empty: st.subheader("מגמת מחיר"); st.line_chart(h.groupby(h.order_date.dt.to_period("Q").astype(str)).price_usd.median(), color=BLUE)
-            st.subheader("הזמנות פתוחות"); open_table(d)
-            main = d.groupby("supplier").value_usd.sum().idxmax()
-            st.download_button(f"📄 תיק משא ומתן מול {main}", brief(main, data[data.supplier == main], data, lines or None), "negotiation_part.docx")
+            table(x.groupby("supplier", observed=True).agg(**{"מחיר מינימלי": ("unit", "min"), "מחיר חציוני": ("unit", "median"), "הזמנות": ("order", "nunique")}).round(4).reset_index())
+            tr = x.dropna(subset=["open_date"])
+            if len(tr) > 1: st.subheader("מחיר לפי רבעון פתיחת ההזמנה"); st.line_chart(tr.groupby(tr.open_date.dt.to_period("Q").astype(str)).unit.median(), color=BLUE)
+            main = x.groupby("supplier", observed=True).open_value.sum().idxmax()
+            st.download_button(f"📄 תיק משא ומתן מול {main}", brief(main, op[op.supplier == main], hist[hist.supplier == main], lines or None), "negotiation_part.docx")
+        st.subheader("הזמנות פתוחות"); open_table(o)
 
 with tabs[3]:
-    div = st.selectbox("מינהל רכש", sorted(data.division.unique()), index=None, placeholder="בחר מינהל")
+    div = st.selectbox("מינהל רכש", divisions, index=None, placeholder="בחר מינהל", key="div")
     if div:
-        d = data[data.division == div]
-        kpis([("היקף רכש", money(d.value_usd.sum())), ("הזמנות", f"{d.order.nunique():,}"), ("ספקים", d.supplier.nunique()),
-              ("קניינים", d[d.buyer != ""].buyer.nunique() or "אין נתון"), ("באיחור", d[late(d)].order.nunique())])
+        o, h = op[op.division == div], hist[hist.division == div]
+        kpis([("ערך רכש", money(h.value.sum())), ("הזמנות", f"{h.order.nunique():,}"), ("ספקים", f"{h.supplier.nunique():,}"),
+              ("קבוצות רכש", f"{h.buyer.nunique():,}"), ('ערך עול"ב', money(o.open_value.sum()))])
         a, b = st.columns(2)
-        with a: st.subheader("היקף לפי שנים"); by_year(d)
+        with a: st.subheader("ערך רכש לפי שנים"); by_year(h)
         with b:
             st.subheader("לפי קטגוריה")
-            st.bar_chart(d.assign(category=d.category.replace("", "ללא")).groupby("category").value_usd.sum(), color=BLUE, horizontal=True)
+            st.bar_chart(top(h, "item_cat", "value").rename(index={"": "ללא"}).rename_axis("קטגוריה"), color=BLUE, horizontal=True)
         st.subheader("ספקים מובילים")
-        top = d.groupby("supplier").value_usd.sum().sort_values(ascending=False).head(10)
-        table(pd.DataFrame({"supplier": top.index, "היקף USD": top.round(0).values, "חלק %": (top/d.value_usd.sum()*100).round(1).values}))
-        st.subheader("הזמנות פעילות"); open_table(d)
+        t = top(h, "supplier", "value")
+        table(pd.DataFrame({"supplier": t.index.astype(str), "value": t.values.round(0), "חלק %": (t.values / h.value.sum() * 100).round(1)}))
+        st.subheader("הזמנות פעילות"); open_table(o)
 
 with tabs[4]:
     st.caption('מק"טים שפתוחים בשני מינהלים או יותר. אלה הזמנות שכבר יצאו: הן מצביעות על מועמדים להסכם מסגרת, לא על כמות שעוד אפשר לאחד.')
-    op = data[data.open_qty > 0].assign(open_value=lambda x: x.open_qty * x.price_usd)
-    g = op.groupby("part").agg(תיאור=("desc","first"), מינהלים=("division", lambda s: ", ".join(sorted(set(s)))), מספר=("division","nunique"),
-                               כמות=("open_qty","sum"), ערך=("open_value","sum"), מינ=("price_usd","min"), מקס=("price_usd","max"))
-    g = g[g["מספר"] >= 2].assign(**{"פער מחיר %": lambda x: ((x["מקס"]/x["מינ"]-1)*100).round(1)}).sort_values("ערך", ascending=False)
-    g = g.drop(columns="מספר").rename(columns={"כמות":"כמות פתוחה","ערך":"ערך פתוח USD","מינ":"מחיר נמוך","מקס":"מחיר גבוה"}).round(2).reset_index()
-    if g.empty: st.info("אין כרגע מק\"טים משותפים פתוחים.")
+    x = op[op.part != ""]
+    x = x[x.part.isin(x.groupby("part").division.nunique().loc[lambda s: s >= 2].index)]
+    if x.empty: st.info("אין כרגע מק\"טים משותפים פתוחים.")
     else:
-        table(g); st.download_button("⬇️ ייצוא ל־CSV", g.to_csv(index=False).encode("utf-8-sig"), "consolidation.csv")
+        g = x.groupby("part").agg(desc=("desc", "first"), n=("division", "nunique"), q=("open_qty", "sum"), v=("open_value", "sum"),
+                                  mn=("unit", "min"), mx=("unit", "max"))
+        g["פער מחיר %"] = ((g.mx / g.mn - 1) * 100).round(1)
+        g = g.sort_values("v", ascending=False).rename(columns={"n": "מינהלים", "q": 'כמות עול"ב', "v": 'ערך עול"ב', "mn": "מחיר נמוך", "mx": "מחיר גבוה"}).round(4).reset_index()
+        table(g, limit=1000)
+        st.caption("פער גדול מאוד עשוי להעיד על יחידות מידה שונות או על הנדסה חד-פעמית. לבדוק לפני משא ומתן.")
+        st.download_button("⬇️ ייצוא ל־CSV", g.to_csv(index=False).encode("utf-8-sig"), "consolidation.csv")
 
 with tabs[5]:
-    st.caption("מענה לפי כללים על הנתונים שטענת, בלי שליחה לאינטרנט. לשאלות חופשיות השתמש בסוכן ב־Copilot Studio.")
-    ex = data[data.open_qty > 0].iloc[0] if (data.open_qty > 0).any() else data.iloc[0]
-    st.caption(f'דוגמאות: "כמה הזמנות פתוחות יש מול {ex.supplier}?" · "קיבלתי הצעה של 14$ למק״ט {ex.part}"')
+    st.caption("מענה לפי כללים על הדוחות שטענת, בלי שליחה לאינטרנט. לשאלות חופשיות השתמש בסוכן ב־Copilot Studio.")
+    st.caption('דוגמאות: "כמה הזמנות פתוחות יש מול <קוד ספק>?" · "קיבלתי הצעה של 45 $ ל <מק״ט יצרן>"')
     q = st.text_input("שאלה", key="q")
     if q:
-        text, tbl = answer(q, data); st.markdown(text.replace("$", "\\$"))
+        text, tbl = answer(q, op, hist, {p.upper(): p for p in descs}); st.markdown(text.replace("$", "\\$"))
         if tbl is not None: table(tbl)
 
 with tabs[6]:
-    market_tab(data)
+    market_tab(op, list(descs), to_usd)
