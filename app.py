@@ -149,7 +149,9 @@ def table(d, cols=None, limit=2000):
     d = d.head(limit).copy()
     for c in DATES:
         if c in d: d[c] = d[c].dt.strftime("%d/%m/%Y")
-    st.dataframe(d.rename(columns=LABELS), hide_index=True, width="stretch")
+    d = d.rename(columns=LABELS)
+    nums = {c: st.column_config.NumberColumn(format="localized") for c in d.select_dtypes("number").columns}
+    st.dataframe(d, hide_index=True, width="stretch", column_config=nums)
 
 def open_table(d):
     x = d.sort_values("due").copy()
@@ -210,7 +212,7 @@ def make_docx(title, sections):
 
 def brief(name, o, h, offer=None):
     s = [("שורה תחתונה", supplier_insights(o, h)),
-         ("היקף פעילות", [f"ערך רכש בדוח הפרט: {money(h.value.sum())}", f"הזמנות בדוח הפרט: {h.order.nunique():,}",
+         ("היקף פעילות", [f"ערך רכש מצטבר {YEARS}: {money(h.value.sum())}", f"הזמנות בדוח הפרט: {h.order.nunique():,}",
                           f"ערך עול\"ב: {money(o.open_value.sum())}", f"הזמנות פתוחות: {o.order.nunique():,}",
                           f"מינהלים: {', '.join(sorted(set(h.division.astype(str)) | set(o.division.astype(str))))}"]),
          ("תנאי תשלום", sorted(set(o.pay_terms.astype(str)) - {""}) or ["אין נתון"]),
@@ -246,7 +248,7 @@ def answer(q, o, h, parts):
         return (f"**{head}: המחיר {v}.** {price(x)} מול ממוצע {price(s['avg'])} ({gap:+.1f}%), מינימום {price(s['mn'])}. ההשוואה לא מנטרלת הבדלי כמות.", s["by_div"])
     cols = ["order", "division", "supplier", "part", "open_qty", "unit", "due"]
     return (f"**{head}:** {o.order.nunique():,} הזמנות פתוחות בערך {money(o.open_value.sum())}, מהן {o[late(o)].order.nunique():,} באיחור. "
-            f"ערך רכש בדוח הפרט: {money(h.value.sum())}.", o[cols].sort_values("due").head(30))
+            f"ערך רכש מצטבר {YEARS}: {money(h.value.sum())}.", o[cols].sort_values("due").head(30))
 
 # ---------- מחירי שוק חיים (Mouser / DigiKey) ----------
 # זה החלק היחיד שיוצא לרשת: נשלחים רק מק"ט יצרן וכמות, ורק בלחיצה על "חפש".
@@ -542,7 +544,7 @@ if not is_demo:
     st.sidebar.success(f'עול"ב: {len(op):,} שורות · פרט: {len(hist):,} שורות')
     if op.empty: st.warning('לא נטען דוח עול"ב, ולכן אין מחירי יחידה והזמנות פתוחות.')
     if hist.empty: st.warning("לא נטען דוח פרט, ולכן אין היקפי רכש.")
-cur = st.sidebar.selectbox("מטבע הדוחות", ["לא צוין", "$", "₪", "€"])
+cur = st.sidebar.selectbox("מטבע הדוחות", ["$", "₪", "€", "לא צוין"])
 SIGN = "" if cur == "לא צוין" else cur
 to_usd = 1.0 if cur == "$" else st.sidebar.number_input(f"1 {cur} = ? USD", min_value=0.0, format="%.4f") if SIGN else 0.0
 if is_demo: st.info('מוצגים נתוני הדגמה. טען את דוח הפרט ואת דוח העול"ב בסרגל הצד.')
@@ -554,6 +556,8 @@ def part_index(files):
     d = pd.concat([o[["part", "desc"]], h[["part", "desc"]]]).query("part != ''").drop_duplicates("part")
     return dict(zip(d.part, d.desc))
 descs = part_index(files)
+y = hist.open_date.dt.year.dropna()
+YEARS = f"{int(y.min())}–{int(y.max())}" if len(y) else ""
 suppliers = sorted((set(hist.supplier.astype(str)) | set(op.supplier.astype(str))) - {""})
 divisions = sorted((set(hist.division.astype(str)) | set(op.division.astype(str))) - {""})
 
@@ -574,8 +578,10 @@ with tabs[1]:
     name = st.selectbox("חיפוש ספק לפי שם או קוד", suppliers, index=None, placeholder="הקלד שם או קוד", key="sup")
     if name:
         o, h = op[op.supplier == name], hist[hist.supplier == name]
-        kpis([("ערך רכש", money(h.value.sum())), ("הזמנות", f"{h.order.nunique():,}"), ('ערך עול"ב', money(o.open_value.sum())),
-              ("פתוחות", f"{o.order.nunique():,}"), ("באיחור", f"{o[late(o)].order.nunique():,}")])
+        st.subheader('עול"ב - יתרה פתוחה')
+        kpis([('ערך עול"ב', money(o.open_value.sum())), ("הזמנות פתוחות", f"{o.order.nunique():,}"), ("באיחור", f"{o[late(o)].order.nunique():,}")])
+        st.subheader(f"היסטוריה {YEARS} - כל ההזמנות, כולל מה שכבר סופק")
+        kpis([("ערך רכש מצטבר", money(h.value.sum())), ("הזמנות", f"{h.order.nunique():,}")])
         st.subheader("תובנות והמלצות")
         for i in supplier_insights(o, h): st.markdown("✔️ " + i.replace("$", "\\$"))
         a, b = st.columns(2)
